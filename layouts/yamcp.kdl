@@ -1,12 +1,12 @@
 // Zellij layout template for AI Terminal with the Approval Gate plugin.
 //
 // Recommended: run ./install.sh to render this layout with your literal $HOME path
-// into ~/.config/zellij/layouts/ai-approval.kdl, then launch with:
-//   zellij --new-session-with-layout ~/.config/zellij/layouts/ai-approval.kdl
-//   zellij --session <session> --new-session-with-layout ~/.config/zellij/layouts/ai-approval.kdl
+// into ~/.config/zellij/layouts/yamcp.kdl, then launch with:
+//   zellij --new-session-with-layout ~/.config/zellij/layouts/yamcp.kdl
+//   zellij --session <session> --new-session-with-layout ~/.config/zellij/layouts/yamcp.kdl
 //
 // If using this file directly, replace the `location` URL below with the literal
-// absolute path to your compiled `zellij-ai-approval.wasm`.
+// absolute path to your compiled `zellij-yamcp.wasm`.
 
 layout {
     default_tab_template {
@@ -33,8 +33,8 @@ layout {
 
             // Right: persistent AI Approval Gate plugin pane
             pane size="38%" name="AI Approval Gate" {
-                plugin location="file:/path/to/zellij-ai-approval.wasm" {
-                    pipe_name "ai_approval"
+                plugin location="file:/path/to/zellij-yamcp.wasm" {
+                    pipe_name "yamcp"
                     // Optional: start with auto-approve enabled ("true", "1", or "yes")
                     // auto_approve "true"
                 }

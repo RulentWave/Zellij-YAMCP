@@ -2,7 +2,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Build and install zellij-ai-approval (WASM plugin + native MCP server + layout) on Windows.
+# Build and install zellij-yamcp (WASM plugin + native MCP server + layout) on Windows.
 # Uses exact literal forward-slash `file:/C:/...` plugin URIs because Zellij 0.44+ matches
 # `file:` plugin URLs literally.
 
@@ -28,27 +28,27 @@ if ([string]::IsNullOrWhiteSpace($ScriptDir)) {
 
 $PluginDir = Join-Path $env:APPDATA "Zellij\config\plugins"
 $LayoutDir = Join-Path $env:APPDATA "Zellij\config\layouts"
-$BinDir = Join-Path $env:LOCALAPPDATA "zellij-ai-approval\bin"
+$BinDir = Join-Path $env:LOCALAPPDATA "zellij-yamcp\bin"
 
-$WasmDest = Join-Path $PluginDir "zellij-ai-approval.wasm"
-$LayoutDest = Join-Path $LayoutDir "ai-approval.kdl"
-$BinDest = Join-Path $BinDir "zellij-ai-approval-mcp.exe"
+$WasmDest = Join-Path $PluginDir "zellij-yamcp.wasm"
+$LayoutDest = Join-Path $LayoutDir "yamcp.kdl"
+$BinDest = Join-Path $BinDir "zellij-yamcp-mcp.exe"
 
-# Literal forward-slash file URI (e.g. file:/C:/Users/alice/AppData/Roaming/Zellij/config/plugins/zellij-ai-approval.wasm)
+# Literal forward-slash file URI (e.g. file:/C:/Users/alice/AppData/Roaming/Zellij/config/plugins/zellij-yamcp.wasm)
 $WasmForward = $WasmDest -replace '\\', '/'
 $PluginUrl = "file:/" + $WasmForward.TrimStart('/')
 
 Push-Location -LiteralPath $ScriptDir
 try {
-    Write-Host "==> Building native MCP server (zellij-ai-approval-mcp.exe)..."
-    & cargo build --release --bin zellij-ai-approval-mcp
+    Write-Host "==> Building native MCP server (zellij-yamcp-mcp.exe)..."
+    & cargo build --release --bin zellij-yamcp-mcp
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine("Error: native MCP server build failed.")
         exit $LASTEXITCODE
     }
 
-    Write-Host "==> Building Zellij WASM plugin (zellij-ai-approval.wasm)..."
-    & cargo build --target wasm32-wasip1 --release --bin zellij-ai-approval
+    Write-Host "==> Building Zellij WASM plugin (zellij-yamcp.wasm)..."
+    & cargo build --target wasm32-wasip1 --release --bin zellij-yamcp
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine("Error: wasm32-wasip1 build failed. Ensure the target is installed: rustup target add wasm32-wasip1")
         exit $LASTEXITCODE
@@ -56,8 +56,8 @@ try {
 
     New-Item -ItemType Directory -Force -Path $PluginDir, $LayoutDir, $BinDir | Out-Null
 
-    $WasmSrc = Join-Path $ScriptDir "target\wasm32-wasip1\release\zellij-ai-approval.wasm"
-    $BinSrc = Join-Path $ScriptDir "target\release\zellij-ai-approval-mcp.exe"
+    $WasmSrc = Join-Path $ScriptDir "target\wasm32-wasip1\release\zellij-yamcp.wasm"
+    $BinSrc = Join-Path $ScriptDir "target\release\zellij-yamcp-mcp.exe"
 
     Write-Host "==> Installing WASM plugin to $WasmDest"
     Copy-Item -Force -LiteralPath $WasmSrc -Destination $WasmDest
@@ -99,7 +99,7 @@ layout {
             // Right: persistent AI Approval Gate plugin pane
             pane size="38%" name="AI Approval Gate" {
                 plugin location="$PluginUrl" {
-                    pipe_name "ai_approval"
+                    pipe_name "yamcp"
                     // Optional: start with auto-approve enabled ("true", "1", or "yes")
                     // auto_approve "true"
                 }
@@ -124,7 +124,7 @@ finally {
 }
 
 $BinDestJson = $BinDest.Replace('\', '\\')
-$AuditLogDefault = Join-Path $env:LOCALAPPDATA "zellij-ai-approval\activity.jsonl"
+$AuditLogDefault = Join-Path $env:LOCALAPPDATA "zellij-yamcp\activity.jsonl"
 
 Write-Host @"
 
@@ -138,12 +138,12 @@ Installation complete!
 
 {
   "mcpServers": {
-    "zellij-ai-approval": {
+    "zellij-yamcp": {
       "command": "$BinDestJson",
       "args": [],
       "env": {
         "ZELLIJ_PLUGIN_URL": "$PluginUrl",
-        "ZELLIJ_PIPE_NAME": "ai_approval",
+        "ZELLIJ_PIPE_NAME": "yamcp",
         "ZELLIJ_APPROVAL_TIMEOUT": "120",
         "ZELLIJ_READ_APPROVAL": "zellij"
       }
@@ -159,5 +159,5 @@ Notes:
   approval via the AI Approval Gate pane (ZELLIJ_READ_APPROVAL="zellij"). You can also
   set "elicitation" or "client".
 - Sensitive activity logs default to: $AuditLogDefault
-  (disable with "ZELLIJ_AI_APPROVAL_LOG": "off").
+  (disable with "ZELLIJ_YAMCP_LOG": "off").
 "@

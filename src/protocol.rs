@@ -34,7 +34,7 @@ pub const MAX_QUEUE_LIMIT: usize = 1_024;
 pub const MAX_HISTORY: usize = 20;
 
 /// Default Zellij pipe name.
-pub const DEFAULT_PIPE_NAME: &str = "ai_approval";
+pub const DEFAULT_PIPE_NAME: &str = "yamcp";
 
 /// Environment variable selecting how read-only MCP tools (`list_sessions`,
 /// `list_panes`, `read_pane`) request human approval.
@@ -1838,7 +1838,7 @@ mod tests {
         // PipeName MC/D:
         //   empty, > 64, starts_with('-') || !all(valid_byte)
         //   valid_byte: is_ascii_alphanumeric || '_' || '-' || '.'
-        assert_eq!(PipeName::default().as_str(), "ai_approval");
+        assert_eq!(PipeName::default().as_str(), "yamcp");
         assert_eq!(PipeName::parse("a_b-c.1").unwrap().to_string(), "a_b-c.1");
         let exact_max = "a".repeat(MAX_PIPE_NAME_LEN);
         assert!(PipeName::parse(&exact_max).is_ok());
@@ -2644,7 +2644,7 @@ mod tests {
 
     #[test]
     fn cli_arg_value_accepts_windows_plugin_uris_and_executable_paths() {
-        let uri = "file:/C:/Users/alice/AppData/Roaming/Zellij/config/plugins/zellij-ai-approval.wasm";
+        let uri = "file:/C:/Users/alice/AppData/Roaming/Zellij/config/plugins/zellij-yamcp.wasm";
         let parsed_uri = CliArgValue::parse("ZELLIJ_PLUGIN_URL", uri).unwrap();
         assert_eq!(parsed_uri.as_str(), uri);
 

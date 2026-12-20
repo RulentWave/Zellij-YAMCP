@@ -2444,15 +2444,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zellij-ai-approval"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "zellij-tile",
-]
-
-[[package]]
 name = "zellij-tile"
 version = "0.45.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2517,6 +2508,15 @@ dependencies = [
  "uuid",
  "winapi",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "zellij-yamcp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zellij-tile",
 ]
 
 [[package]]

@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Thin Zellij `0.45.1` WASM plugin adapter (`zellij-ai-approval.wasm`).
+//! Thin Zellij `0.45.1` WASM plugin adapter (`zellij-yamcp.wasm`).
 //!
 //! All state-machine, validation, sanitization, formatting, and rendering logic
-//! lives in the shared `zellij_ai_approval` library so it can be unit-tested on
+//! lives in the shared `zellij_yamcp` library so it can be unit-tested on
 //! native hosts with full branch and MC/D coverage.
 
 #[cfg(target_arch = "wasm32")]
@@ -11,12 +11,12 @@ use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(target_arch = "wasm32")]
-use zellij_ai_approval::plugin::{
+use zellij_yamcp::plugin::{
     IncomingPipeSource, PermissionStatus as PluginPermissionStatus, PluginHost, PluginKey,
     PluginState,
 };
 #[cfg(target_arch = "wasm32")]
-use zellij_ai_approval::protocol::TerminalPaneId;
+use zellij_yamcp::protocol::TerminalPaneId;
 #[cfg(target_arch = "wasm32")]
 use zellij_tile::prelude::*;
 
@@ -174,6 +174,6 @@ impl ZellijPlugin for ZellijApprovalPlugin {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     eprintln!(
-        "zellij-ai-approval is a Zellij WASM plugin. Build it with:\n  cargo build --offline --target wasm32-wasip1 --release --bin zellij-ai-approval"
+        "zellij-yamcp is a Zellij WASM plugin. Build it with:\n  cargo build --offline --target wasm32-wasip1 --release --bin zellij-yamcp"
     );
 }

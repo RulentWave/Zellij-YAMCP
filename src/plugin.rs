@@ -1533,7 +1533,7 @@ mod tests {
     #[test]
     fn load_config_and_pipe_source_restrictions() {
         let mut state = PluginState::default();
-        assert_eq!(default_pipe_name(), "ai_approval");
+        assert_eq!(default_pipe_name(), "yamcp");
         let mut cfg = BTreeMap::new();
         cfg.insert("pipe_name".into(), "custom_pipe".into());
         cfg.insert("auto_approve".into(), "true".into());
@@ -1546,7 +1546,7 @@ mod tests {
         let mut bad_cfg = BTreeMap::new();
         bad_cfg.insert("pipe_name".into(), "-bad".into());
         state.load_config(&bad_cfg);
-        assert_eq!(state.pipe_name().as_str(), "ai_approval");
+        assert_eq!(state.pipe_name().as_str(), "yamcp");
         assert!(!state.approval_mode().is_auto());
 
         let mut host = FakeHost::default();
@@ -1561,14 +1561,14 @@ mod tests {
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Plugin(7),
-            "ai_approval",
+            "yamcp",
             Some("{}")
         ));
         assert!(state.status_message().unwrap().contains("plugin_7"));
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Keybind,
-            "ai_approval",
+            "yamcp",
             Some("{}")
         ));
         assert!(state.status_message().unwrap().contains("keybind"));
@@ -1587,7 +1587,7 @@ mod tests {
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-empty".into()),
-            "ai_approval",
+            "yamcp",
             Some("  ")
         ));
         assert!(host.outputs[0].1.contains("Empty payload"));
@@ -1597,7 +1597,7 @@ mod tests {
         assert!(!state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-empty".into()),
-            "ai_approval",
+            "yamcp",
             None
         ));
         assert_eq!(host.outputs.len(), 1);
@@ -1607,7 +1607,7 @@ mod tests {
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-big".into()),
-            "ai_approval",
+            "yamcp",
             Some(&huge)
         ));
         assert!(host.outputs.last().unwrap().1.contains("Payload too large"));
@@ -1616,7 +1616,7 @@ mod tests {
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-badjson".into()),
-            "ai_approval",
+            "yamcp",
             Some("{oops")
         ));
         assert!(host.outputs.last().unwrap().1.contains("Invalid JSON"));
@@ -1626,7 +1626,7 @@ mod tests {
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-plug".into()),
-            "ai_approval",
+            "yamcp",
             Some(&plugin_payload)
         ));
         let dec: ApprovalDecision =
@@ -1647,7 +1647,7 @@ mod tests {
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-exp".into()),
-            "ai_approval",
+            "yamcp",
             Some(&expired_payload)
         ));
         let exp_dec: ApprovalDecision =
@@ -1669,7 +1669,7 @@ mod tests {
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-1".into()),
-            "ai_approval",
+            "yamcp",
             Some(&ok1)
         ));
         assert_eq!(state.queue().len(), 1);
@@ -1680,13 +1680,13 @@ mod tests {
         assert!(!state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-1".into()),
-            "ai_approval",
+            "yamcp",
             None
         ));
         assert!(!state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-1".into()),
-            "ai_approval",
+            "yamcp",
             Some("   ")
         ));
         assert_eq!(host.outputs.len(), outputs_before);
@@ -1697,7 +1697,7 @@ mod tests {
         assert!(state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-2".into()),
-            "ai_approval",
+            "yamcp",
             Some(&ok2)
         ));
         assert!(host.outputs.last().unwrap().1.contains("queue is full"));
@@ -1731,8 +1731,8 @@ mod tests {
         })
         .to_string();
         let c2 = req_json("req-2", "terminal_2", "partial", false);
-        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p1".into()), "ai_approval", Some(&c1));
-        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p2".into()), "ai_approval", Some(&c2));
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p1".into()), "yamcp", Some(&c1));
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p2".into()), "yamcp", Some(&c2));
 
         // Navigate & scroll
         assert!(state.handle_key(&mut host, PluginKey::ScrollDown));
@@ -1765,7 +1765,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-auto".into()),
-            "ai_approval",
+            "yamcp",
             Some(&auto_req),
         );
         assert_eq!(host.written_chars.len(), 1);
@@ -1904,7 +1904,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let p = req_json("req-nl", "terminal_1", &long_text, false);
-        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p1".into()), "ai_approval", Some(&p));
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p1".into()), "yamcp", Some(&p));
 
         let view0 = state.render_lines(16, 65);
         assert_eq!(view0.len(), 16);
@@ -1938,7 +1938,7 @@ mod tests {
         // Control/bidi warning on SendMode::Command
         state.handle_key(&mut host, PluginKey::Reject);
         let bidi_cmd = req_json("req-bidi", "terminal_1", "echo \x1b[31mhi\u{202E}", true);
-        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p2".into()), "ai_approval", Some(&bidi_cmd));
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p2".into()), "yamcp", Some(&bidi_cmd));
         let bidi_view = state.render_lines(16, 65);
         let bidi_plain = bidi_view.iter().map(|l| strip_ansi(l)).collect::<Vec<_>>().join("\n");
         assert!(bidi_plain.contains("WARN: escaped control/bidi chars"));
@@ -1961,7 +1961,7 @@ mod tests {
         let mut state = PluginState::default();
         let mut host = FakeHost::default();
         let req = req_json("req-1", "terminal_1", "echo hi", true);
-        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p1".into()), "ai_approval", Some(&req));
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p1".into()), "yamcp", Some(&req));
 
         // Arming then non-Esc key disarms and executes key
         state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
@@ -1994,7 +1994,7 @@ mod tests {
             state.handle_incoming_pipe(
                 &mut host,
                 IncomingPipeSource::Cli(format!("p-{i}")),
-                "ai_approval",
+                "yamcp",
                 Some(&payload),
             );
         }
@@ -2009,7 +2009,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-forever".into()),
-            "ai_approval",
+            "yamcp",
             Some(&no_ttl),
         );
         host.now_ms = Some(10_000);
@@ -2037,7 +2037,7 @@ mod tests {
         race_state.handle_incoming_pipe(
             &mut race_host,
             IncomingPipeSource::Cli("p-race".into()),
-            "ai_approval",
+            "yamcp",
             Some(&race_req),
         );
         *race_host.clock_sequence.borrow_mut() = VecDeque::from([Some(1_999), Some(2_000)]);
@@ -2072,7 +2072,7 @@ mod tests {
             state.handle_incoming_pipe(
                 &mut host,
                 IncomingPipeSource::Cli(p.into()),
-                "ai_approval",
+                "yamcp",
                 Some(&body),
             );
         }
@@ -2148,7 +2148,7 @@ mod tests {
             "kind": "read",
             "id": "r-ls",
             "action": "list_sessions",
-            "source": "zellij-ai-approval-mcp",
+            "source": "zellij-yamcp-mcp",
             "expires_at_epoch_ms": 5_000
         })
         .to_string();
@@ -2197,7 +2197,7 @@ mod tests {
             assert!(state.handle_incoming_pipe(
                 &mut host,
                 IncomingPipeSource::Cli(p.into()),
-                "ai_approval",
+                "yamcp",
                 Some(body)
             ));
         }
@@ -2289,7 +2289,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-exp".into()),
-            "ai_approval",
+            "yamcp",
             Some(&exp_read),
         );
         host.now_ms = Some(2_500);
@@ -2312,7 +2312,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-old".into()),
-            "ai_approval",
+            "yamcp",
             Some(&old_read),
         );
         let old_dec: ApprovalDecision =
@@ -2336,7 +2336,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-auto".into()),
-            "ai_approval",
+            "yamcp",
             Some(&auto_read),
         );
         let auto_dec: ApprovalDecision =
@@ -2358,7 +2358,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-inv".into()),
-            "ai_approval",
+            "yamcp",
             Some(&invalid_read),
         );
         let inv_dec: ApprovalDecision =
@@ -2413,7 +2413,7 @@ mod tests {
             state.handle_incoming_pipe(
                 &mut host,
                 IncomingPipeSource::Cli(p.into()),
-                "ai_approval",
+                "yamcp",
                 Some(body),
             );
         }
@@ -2474,7 +2474,7 @@ mod tests {
             state.handle_incoming_pipe(
                 &mut host,
                 IncomingPipeSource::Cli(p.into()),
-                "ai_approval",
+                "yamcp",
                 Some(body),
             );
             let dec: ApprovalDecision =
@@ -2502,7 +2502,7 @@ mod tests {
             state.handle_incoming_pipe(
                 &mut host,
                 IncomingPipeSource::Cli((*p).into()),
-                "ai_approval",
+                "yamcp",
                 Some(body),
             );
         }
@@ -2517,8 +2517,8 @@ mod tests {
         // and pressing 's' on Write (send_command or send_text) MUST NOT approve or grant!
         let w_cmd = req_json("w-cmd", "terminal_0", "echo danger", true);
         let w_txt = req_json("w-txt", "terminal_0", "raw text", false);
-        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("pw-1".into()), "ai_approval", Some(&w_cmd));
-        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("pw-2".into()), "ai_approval", Some(&w_txt));
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("pw-1".into()), "yamcp", Some(&w_cmd));
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("pw-2".into()), "yamcp", Some(&w_txt));
         assert_eq!(state.queue().len(), 2);
         let outputs_before_write_s = host.outputs.len();
 
@@ -2556,7 +2556,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-auto-chk".into()),
-            "ai_approval",
+            "yamcp",
             Some(&r_auto_check),
         );
         assert_eq!(state.queue().history()[0].outcome, DecisionOutcome::ApprovedAuto);
@@ -2578,7 +2578,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-after-auto".into()),
-            "ai_approval",
+            "yamcp",
             Some(&r_after_auto),
         );
         assert!(state.queue().is_empty());
@@ -2600,7 +2600,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-after-clear".into()),
-            "ai_approval",
+            "yamcp",
             Some(&r_after_clear),
         );
         assert_eq!(state.queue().len(), 1);
@@ -2624,7 +2624,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-exp-1".into()),
-            "ai_approval",
+            "yamcp",
             Some(&exp_read),
         );
         host.now_ms = Some(2_500);
@@ -2650,7 +2650,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-race".into()),
-            "ai_approval",
+            "yamcp",
             Some(&race_read),
         );
         *host.clock_sequence.borrow_mut() = VecDeque::from([Some(1_999), Some(2_000)]);
@@ -2672,7 +2672,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-arm".into()),
-            "ai_approval",
+            "yamcp",
             Some(&arm_read),
         );
         state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
@@ -2693,7 +2693,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-old-match".into()),
-            "ai_approval",
+            "yamcp",
             Some(&old_matching),
         );
         let old_dec: ApprovalDecision =
@@ -2706,7 +2706,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-wfull".into()),
-            "ai_approval",
+            "yamcp",
             Some(&fill_write),
         );
         assert_eq!(state.queue().len(), 1);
@@ -2719,7 +2719,7 @@ mod tests {
         state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-when-full".into()),
-            "ai_approval",
+            "yamcp",
             Some(&match_when_full),
         );
         let full_dec: ApprovalDecision =
@@ -2770,7 +2770,7 @@ mod tests {
                         state.handle_incoming_pipe(
                             &mut host,
                             IncomingPipeSource::Cli("p-w".into()),
-                            "ai_approval",
+                            "yamcp",
                             Some(&write_req),
                         );
                     }
@@ -2778,7 +2778,7 @@ mod tests {
                         state.handle_incoming_pipe(
                             &mut host,
                             IncomingPipeSource::Cli("p-r".into()),
-                            "ai_approval",
+                            "yamcp",
                             Some(&read_req),
                         );
                     }
@@ -2865,7 +2865,7 @@ mod tests {
         idle_state.handle_incoming_pipe(
             &mut host,
             IncomingPipeSource::Cli("p-idle".into()),
-            "ai_approval",
+            "yamcp",
             Some(&read_req),
         );
         idle_state.handle_key(&mut host, PluginKey::AllowForSession);

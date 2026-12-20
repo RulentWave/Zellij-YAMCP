@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Native stdio MCP JSON-RPC 2.0 server (`zellij-ai-approval-mcp`).
+//! Native stdio MCP JSON-RPC 2.0 server (`zellij-yamcp-mcp`).
 //!
 //! Bridges AI agents over newline-delimited JSON-RPC 2.0 stdio to the Zellij
 //! `0.45.1` approval-gate WASM plugin, transporting JSON payloads over stdin to
@@ -11,13 +11,13 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use zellij_ai_approval::audit::{
+use zellij_yamcp::audit::{
     resolve_audit_log_target, AuditEntry, AuditLogTarget, AuditSink, FileAuditSink, NoopAuditSink,
 };
-use zellij_ai_approval::mcp::{
+use zellij_yamcp::mcp::{
     serve_stdio, CommandOutput, CommandSpec, McpConfig, RunnerError, ZellijMcpServer, ZellijRunner,
 };
-use zellij_ai_approval::protocol::RequestId;
+use zellij_yamcp::protocol::RequestId;
 
 /// Maximum bytes read from a single subprocess stdout or stderr stream (4 MiB).
 const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
@@ -268,7 +268,7 @@ mod tests {
 
         // Non-existent program returns RunnerError::Io
         let missing = runner.run(&CommandSpec {
-            program: "/nonexistent-binary-zellij-ai-approval-test".into(),
+            program: "/nonexistent-binary-zellij-yamcp-test".into(),
             args: vec![],
             stdin: None,
             timeout: Duration::from_secs(1),
@@ -321,7 +321,7 @@ mod tests {
 
         // Non-existent program returns RunnerError::Io
         let missing = runner.run(&CommandSpec {
-            program: r"C:\nonexistent-binary-zellij-ai-approval-test.exe".into(),
+            program: r"C:\nonexistent-binary-zellij-yamcp-test.exe".into(),
             args: vec![],
             stdin: None,
             timeout: Duration::from_secs(1),

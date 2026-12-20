@@ -1,5 +1,5 @@
 [package]
-name = "zellij-ai-approval"
+name = "zellij-yamcp"
 version = "0.1.0"
 edition = "2021"
 description = "Zellij-YAMCP: Human-in-the-loop Zellij approval-gate WASM plugin and native MCP server for AI agents"
@@ -22,16 +22,16 @@ indexing_slicing = "warn"
 unwrap_used = "deny"
 
 [lib]
-name = "zellij_ai_approval"
+name = "zellij_yamcp"
 path = "src/lib.rs"
 
 [[bin]]
-name = "zellij-ai-approval"
+name = "zellij-yamcp"
 path = "src/main.rs"
 
 [[bin]]
-name = "zellij-ai-approval-mcp"
-path = "src/bin/zellij-ai-approval-mcp.rs"
+name = "zellij-yamcp-mcp"
+path = "src/bin/zellij-yamcp-mcp.rs"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

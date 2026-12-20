@@ -2,7 +2,7 @@
 
 Spawns an isolated temporary Zellij session attached to a PTY (via pty.openpty)
 using the real layout and compiled WASM plugin, then exercises the native Rust
-MCP server binary (`target/release/zellij-ai-approval-mcp`) over stdio
+MCP server binary (`target/release/zellij-yamcp-mcp`) over stdio
 JSON-RPC 2.0 end-to-end.
 
 Note on Zellij 0.45.1:
@@ -43,9 +43,9 @@ from typing import Any
 # Preserve exact path string (do NOT resolve symlinks like /home -> /var/home),
 # because Zellij matches plugin URL strings literally.
 ROOT = Path(os.path.abspath(Path(__file__).parent.parent))
-WASM_PATH = ROOT / "target" / "wasm32-wasip1" / "release" / "zellij-ai-approval.wasm"
-MCP_BIN_PATH = ROOT / "target" / "release" / "zellij-ai-approval-mcp"
-LAYOUT_PATH = ROOT / "layouts" / "approval.kdl"
+WASM_PATH = ROOT / "target" / "wasm32-wasip1" / "release" / "zellij-yamcp.wasm"
+MCP_BIN_PATH = ROOT / "target" / "release" / "zellij-yamcp-mcp"
+LAYOUT_PATH = ROOT / "layouts" / "yamcp.kdl"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
@@ -74,7 +74,7 @@ def _wait_until(predicate, timeout: float = 10.0, interval: float = 0.1, desc: s
 
 
 class RustMcpClient:
-    """Drives the compiled native Rust `zellij-ai-approval-mcp` binary over stdio."""
+    """Drives the compiled native Rust `zellij-yamcp-mcp` binary over stdio."""
 
     def __init__(
         self,
@@ -407,7 +407,7 @@ class ZellijLiveTestSession:
 
 @unittest.skipUnless(
     shutil.which("zellij") is not None and WASM_PATH.exists() and MCP_BIN_PATH.exists(),
-    "Requires zellij binary, built zellij-ai-approval.wasm, and built zellij-ai-approval-mcp",
+    "Requires zellij binary, built zellij-yamcp.wasm, and built zellij-yamcp-mcp",
 )
 class TestZellijLiveEndToEnd(unittest.TestCase):
     sess: ZellijLiveTestSession
@@ -433,10 +433,10 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             "ZELLIJ_BIN": "zellij",
             "ZELLIJ_SESSION": cls.sess.session,
             "ZELLIJ_PLUGIN_URL": f"file:{WASM_PATH}",
-            "ZELLIJ_PIPE_NAME": "ai_approval",
+            "ZELLIJ_PIPE_NAME": "yamcp",
             "ZELLIJ_APPROVAL_TIMEOUT": "15",
             "ZELLIJ_READ_APPROVAL": "client",
-            "ZELLIJ_AI_APPROVAL_LOG": str(cls.audit_log_path),
+            "ZELLIJ_YAMCP_LOG": str(cls.audit_log_path),
         })
         cls.client = RustMcpClient(MCP_BIN_PATH, cls.mcp_env)
 
@@ -470,7 +470,7 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             1
             for p in self.sess.list_panes()
             if p.get("is_plugin")
-            and "zellij-ai-approval" in (p.get("plugin_url") or "").lower()
+            and "zellij-yamcp" in (p.get("plugin_url") or "").lower()
         )
 
     def test_01_plugin_ready_list_panes_and_non_object_args_rejected(self) -> None:
@@ -653,11 +653,11 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
         bad = self.sess.run_cli(
             "pipe",
             "--name",
-            "ai_approval",
+            "yamcp",
             "--plugin",
             f"file:{WASM_PATH}",
             "--plugin-configuration",
-            "pipe_name=ai_approval",
+            "pipe_name=yamcp",
             stdin_text="{not valid json\n",
             timeout=5.0,
         )
@@ -669,11 +669,11 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
         empty = self.sess.run_cli(
             "pipe",
             "--name",
-            "ai_approval",
+            "yamcp",
             "--plugin",
             f"file:{WASM_PATH}",
             "--plugin-configuration",
-            "pipe_name=ai_approval",
+            "pipe_name=yamcp",
             "--",
             "",
             timeout=5.0,
@@ -802,11 +802,11 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             refused = self.sess.run_cli(
                 "pipe",
                 "--name",
-                "ai_approval",
+                "yamcp",
                 "--plugin",
                 f"file:{WASM_PATH}",
                 "--plugin-configuration",
-                "pipe_name=ai_approval",
+                "pipe_name=yamcp",
                 stdin_text=plugin_req + "\n",
                 timeout=5.0,
             )

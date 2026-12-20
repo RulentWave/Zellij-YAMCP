@@ -30,9 +30,9 @@ cd Zellij-YAMCP
 ```
 
 This builds and installs:
-- `~/.local/bin/zellij-ai-approval-mcp` (MCP server)
-- `~/.config/zellij/plugins/zellij-ai-approval.wasm` (Zellij plugin)
-- `~/.config/zellij/layouts/ai-approval.kdl` (workspace layout)
+- `~/.local/bin/zellij-yamcp-mcp` (MCP server)
+- `~/.config/zellij/plugins/zellij-yamcp.wasm` (Zellij plugin)
+- `~/.config/zellij/layouts/yamcp.kdl` (workspace layout)
 
 ### Windows (PowerShell)
 
@@ -42,7 +42,7 @@ cd Zellij-YAMCP
 .\install.ps1
 ```
 
-Installs to `%LOCALAPPDATA%\zellij-ai-approval\bin\` and `%APPDATA%\Zellij\config\`.
+Installs to `%LOCALAPPDATA%\zellij-yamcp\bin\` and `%APPDATA%\Zellij\config\`.
 
 *(Prebuilt `.wasm`, Linux tarballs, and Windows zips are also attached to [GitHub Releases](https://github.com/RulentWave/Zellij-YAMCP/releases).)*
 
@@ -56,11 +56,11 @@ Both `install.sh` and `install.ps1` print an exact `mcp_config.json` snippet wit
 ```json
 {
   "mcpServers": {
-    "zellij-ai-approval": {
-      "command": "/home/<you>/.local/bin/zellij-ai-approval-mcp",
+    "zellij-yamcp": {
+      "command": "/home/<you>/.local/bin/zellij-yamcp-mcp",
       "args": [],
       "env": {
-        "ZELLIJ_PLUGIN_URL": "file:/home/<you>/.config/zellij/plugins/zellij-ai-approval.wasm"
+        "ZELLIJ_PLUGIN_URL": "file:/home/<you>/.config/zellij/plugins/zellij-yamcp.wasm"
       }
     }
   }
@@ -71,11 +71,11 @@ Both `install.sh` and `install.ps1` print an exact `mcp_config.json` snippet wit
 ```json
 {
   "mcpServers": {
-    "zellij-ai-approval": {
-      "command": "C:\\Users\\<you>\\AppData\\Local\\zellij-ai-approval\\bin\\zellij-ai-approval-mcp.exe",
+    "zellij-yamcp": {
+      "command": "C:\\Users\\<you>\\AppData\\Local\\zellij-yamcp\\bin\\zellij-yamcp-mcp.exe",
       "args": [],
       "env": {
-        "ZELLIJ_PLUGIN_URL": "file:/C:/Users/<you>/AppData/Roaming/Zellij/config/plugins/zellij-ai-approval.wasm"
+        "ZELLIJ_PLUGIN_URL": "file:/C:/Users/<you>/AppData/Roaming/Zellij/config/plugins/zellij-yamcp.wasm"
       }
     }
   }
@@ -89,7 +89,7 @@ Both `install.sh` and `install.ps1` print an exact `mcp_config.json` snippet wit
 ### Start a new Zellij session with the approval pane
 
 ```bash
-zellij --session work --new-session-with-layout ai-approval
+zellij --session work --new-session-with-layout yamcp
 ```
 
 On first launch, Zellij asks permission for the plugin to read pane state, write to stdin, and read CLI pipes — press **`y`** to grant.
@@ -98,8 +98,8 @@ On first launch, Zellij asks permission for the plugin to read pane state, write
 
 ```bash
 zellij action new-pane --floating --pinned true \
-  --plugin file:/home/<you>/.config/zellij/plugins/zellij-ai-approval.wasm \
-  --configuration pipe_name=ai_approval \
+  --plugin file:/home/<you>/.config/zellij/plugins/zellij-yamcp.wasm \
+  --configuration pipe_name=yamcp \
   --name "AI Approval Gate"
 ```
 
@@ -107,10 +107,10 @@ You can also bind a shortcut in `~/.config/zellij/config.kdl` to toggle it anyti
 
 ```kdl
 bind "Alt a" {
-    LaunchOrFocusPlugin "file:/home/<you>/.config/zellij/plugins/zellij-ai-approval.wasm" {
+    LaunchOrFocusPlugin "file:/home/<you>/.config/zellij/plugins/zellij-yamcp.wasm" {
         floating true
         move_to_focused_tab true
-        pipe_name "ai_approval"
+        pipe_name "yamcp"
     }
 }
 ```
@@ -144,24 +144,24 @@ bind "Alt a" {
 
 ## Configuration
 
-All environment variables on `zellij-ai-approval-mcp` are optional except `ZELLIJ_PLUGIN_URL` (recommended so requests always route to your plugin):
+All environment variables on `zellij-yamcp-mcp` are optional except `ZELLIJ_PLUGIN_URL` (recommended so requests always route to your plugin):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ZELLIJ_PLUGIN_URL` | *(unset)* | `file:/...` URI of `zellij-ai-approval.wasm` (must match the exact path spelling in your layout) |
+| `ZELLIJ_PLUGIN_URL` | *(unset)* | `file:/...` URI of `zellij-yamcp.wasm` (must match the exact path spelling in your layout) |
 | `ZELLIJ_SESSION` | *(auto)* | Pin a default session name if you prefer not to let the agent pick via `session` |
 | `ZELLIJ_READ_APPROVAL` | `zellij` | How read tools are approved: `zellij` (in-pane), `elicitation` (MCP prompt), or `client` (no extra prompt) |
 | `ZELLIJ_APPROVAL_TIMEOUT` | `120` | Seconds to wait for a decision before timing out |
-| `ZELLIJ_AI_APPROVAL_LOG` | *(OS state dir)* | Custom path for the activity log, or `off` to disable logging |
-| `ZELLIJ_PIPE_NAME` | `ai_approval` | Zellij pipe name (only change if you changed `pipe_name` in your layout) |
+| `ZELLIJ_YAMCP_LOG` | *(OS state dir)* | Custom path for the activity log, or `off` to disable logging |
+| `ZELLIJ_PIPE_NAME` | `yamcp` | Zellij pipe name (only change if you changed `pipe_name` in your layout) |
 
 ### Activity Log
 
 By default, tool activity (timestamp, session, pane, command/text, and decision — **never** `read_pane` screen contents) is logged with user-only permissions to:
-- **Linux / macOS:** `$XDG_STATE_HOME/zellij-ai-approval/activity.jsonl` (or `~/.local/state/zellij-ai-approval/activity.jsonl`)
-- **Windows:** `%LOCALAPPDATA%\zellij-ai-approval\activity.jsonl`
+- **Linux / macOS:** `$XDG_STATE_HOME/zellij-yamcp/activity.jsonl` (or `~/.local/state/zellij-yamcp/activity.jsonl`)
+- **Windows:** `%LOCALAPPDATA%\zellij-yamcp\activity.jsonl`
 
-Set `ZELLIJ_AI_APPROVAL_LOG=off` in your MCP config to disable it.
+Set `ZELLIJ_YAMCP_LOG=off` in your MCP config to disable it.
 
 ---
 
@@ -169,7 +169,7 @@ Set `ZELLIJ_AI_APPROVAL_LOG=off` in your MCP config to disable it.
 
 - **`There is no active session!` when launching a layout:** Zellij's `--layout` flag adds a tab to an *existing* session when combined with `--session`. Use `--new-session-with-layout` (`-n`) to start a new named session:
   ```bash
-  zellij -s work -n ai-approval
+  zellij -s work -n yamcp
   ```
 - **A second floating plugin pane opens instead of using the existing pane:** Make sure the `file:/...` path in `ZELLIJ_PLUGIN_URL` matches your layout's `plugin location="file:/..."` **character-for-character** (Zellij does not canonicalize symlinks like `/home` vs `/var/home`). Re-running `./install.sh` or `.\install.ps1` prints matching paths automatically.
 
@@ -179,8 +179,8 @@ Set `ZELLIJ_AI_APPROVAL_LOG=off` in your MCP config to disable it.
 
 ```bash
 cargo test --all-targets --all-features
-cargo build --release --bin zellij-ai-approval-mcp
-cargo build --target wasm32-wasip1 --release --bin zellij-ai-approval
+cargo build --release --bin zellij-yamcp-mcp
+cargo build --target wasm32-wasip1 --release --bin zellij-yamcp
 python3 tests/test_zellij_live.py -v
 ```
 

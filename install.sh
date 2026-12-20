@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and install zellij-ai-approval (WASM plugin + native MCP server + layout).
+# Build and install zellij-yamcp (WASM plugin + native MCP server + layout).
 # Uses literal $HOME paths (never canonicalized across symlinks like /home -> /var/home)
 # because Zellij 0.45.1 matches `file:` plugin URLs literally.
 
@@ -18,15 +18,15 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-WASM_DEST="${HOME}/.config/zellij/plugins/zellij-ai-approval.wasm"
-LAYOUT_DEST="${HOME}/.config/zellij/layouts/ai-approval.kdl"
-BIN_DEST="${HOME}/.local/bin/zellij-ai-approval-mcp"
+WASM_DEST="${HOME}/.config/zellij/plugins/zellij-yamcp.wasm"
+LAYOUT_DEST="${HOME}/.config/zellij/layouts/yamcp.kdl"
+BIN_DEST="${HOME}/.local/bin/zellij-yamcp-mcp"
 
-echo "==> Building native MCP server (zellij-ai-approval-mcp)..."
-cargo build --release --bin zellij-ai-approval-mcp
+echo "==> Building native MCP server (zellij-yamcp-mcp)..."
+cargo build --release --bin zellij-yamcp-mcp
 
-echo "==> Building Zellij WASM plugin (zellij-ai-approval.wasm)..."
-if ! cargo build --target wasm32-wasip1 --release --bin zellij-ai-approval; then
+echo "==> Building Zellij WASM plugin (zellij-yamcp.wasm)..."
+if ! cargo build --target wasm32-wasip1 --release --bin zellij-yamcp; then
     echo "Error: wasm32-wasip1 build failed. Ensure the target is installed: rustup target add wasm32-wasip1" >&2
     exit 1
 fi
@@ -34,10 +34,10 @@ fi
 mkdir -p "${HOME}/.config/zellij/plugins" "${HOME}/.config/zellij/layouts" "${HOME}/.local/bin"
 
 echo "==> Installing WASM plugin to ${WASM_DEST}"
-install -m 0644 "${SCRIPT_DIR}/target/wasm32-wasip1/release/zellij-ai-approval.wasm" "${WASM_DEST}"
+install -m 0644 "${SCRIPT_DIR}/target/wasm32-wasip1/release/zellij-yamcp.wasm" "${WASM_DEST}"
 
 echo "==> Installing native MCP server to ${BIN_DEST}"
-install -m 0755 "${SCRIPT_DIR}/target/release/zellij-ai-approval-mcp" "${BIN_DEST}"
+install -m 0755 "${SCRIPT_DIR}/target/release/zellij-yamcp-mcp" "${BIN_DEST}"
 
 TMP_LAYOUT="$(mktemp)"
 cleanup() {
@@ -79,7 +79,7 @@ layout {
             // Right: persistent AI Approval Gate plugin pane
             pane size="38%" name="AI Approval Gate" {
                 plugin location="file:${WASM_DEST}" {
-                    pipe_name "ai_approval"
+                    pipe_name "yamcp"
                     // Optional: start with auto-approve enabled ("true", "1", or "yes")
                     // auto_approve "true"
                 }
@@ -110,12 +110,12 @@ Installation complete!
 
 {
   "mcpServers": {
-    "zellij-ai-approval": {
+    "zellij-yamcp": {
       "command": "${BIN_DEST}",
       "args": [],
       "env": {
         "ZELLIJ_PLUGIN_URL": "file:${WASM_DEST}",
-        "ZELLIJ_PIPE_NAME": "ai_approval",
+        "ZELLIJ_PIPE_NAME": "yamcp",
         "ZELLIJ_APPROVAL_TIMEOUT": "120"
       }
     }
@@ -126,8 +126,9 @@ Notes:
 - Omit ZELLIJ_SESSION to let the agent discover sessions dynamically via 'list_sessions'
   and target any session using the optional 'session' parameter (or set ZELLIJ_SESSION
   to pin a default session).
-- Read-only tools ('list_sessions', 'list_panes', 'read_pane') require MCP 2025-06-18
-  'elicitation/create' approval by default (fail-closed). If your MCP client does not
-  advertise elicitation support and relies on its own tool-approval dialogs, add:
-    "ZELLIJ_ALLOW_WITHOUT_ELICITATION": "true"
+- Read-only tools ('list_sessions', 'list_panes', 'read_pane') default to in-terminal
+  approval via the AI Approval Gate pane (ZELLIJ_READ_APPROVAL="zellij", with 's' to
+  allow for the session). You can also set "elicitation" or "client".
+- Activity logs default to ~/.local/state/zellij-yamcp/activity.jsonl
+  (disable with "ZELLIJ_YAMCP_LOG": "off").
 EOF

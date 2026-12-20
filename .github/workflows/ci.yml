@@ -33,7 +33,7 @@ jobs:
 
       - name: Run Clippy (wasm32-wasip1 strict gate)
         run: >
-          cargo clippy --target wasm32-wasip1 --bin zellij-ai-approval --
+          cargo clippy --target wasm32-wasip1 --bin zellij-yamcp --
           -D warnings
           -D clippy::wildcard_enum_match_arm
           -D clippy::match_wildcard_for_single_variants
@@ -44,10 +44,10 @@ jobs:
         run: cargo test --all-targets --all-features
 
       - name: Build native MCP server release binary
-        run: cargo build --release --bin zellij-ai-approval-mcp
+        run: cargo build --release --bin zellij-yamcp-mcp
 
       - name: Build Zellij WASM plugin release binary
-        run: cargo build --target wasm32-wasip1 --release --bin zellij-ai-approval
+        run: cargo build --target wasm32-wasip1 --release --bin zellij-yamcp
 
       - name: Validate install.sh syntax
         run: bash -n install.sh
@@ -89,7 +89,7 @@ jobs:
 
       - name: Build native MCP server release binary (Windows)
         shell: bash
-        run: cargo build --release --bin zellij-ai-approval-mcp
+        run: cargo build --release --bin zellij-yamcp-mcp
 
       - name: Validate install.ps1 PowerShell syntax
         shell: pwsh

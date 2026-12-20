@@ -20,7 +20,7 @@ use std::cell::Cell;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
-pub const SERVER_NAME: &str = "zellij-ai-approval-mcp";
+pub const SERVER_NAME: &str = "zellij-yamcp-mcp";
 pub const SERVER_VERSION: &str = "0.1.0";
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const PROTOCOL_VERSION_LEGACY: &str = "2024-11-05";
@@ -2099,7 +2099,7 @@ mod tests {
             Some(SessionName::parse("work").unwrap()),
             Some(CliArgValue::parse("url", "file:/opt/plugin.wasm").unwrap()),
             None,
-            PipeName::parse("ai_approval").unwrap(),
+            PipeName::parse("yamcp").unwrap(),
             PositiveTimeoutSecs::parse(45.0).unwrap(),
             PositiveTimeoutSecs::parse(15.0).unwrap(),
         )
@@ -2112,7 +2112,7 @@ mod tests {
             Some(SessionName::parse("work").unwrap()),
             Some(CliArgValue::parse("url", "file:/opt/plugin.wasm").unwrap()),
             None,
-            PipeName::parse("ai_approval").unwrap(),
+            PipeName::parse("yamcp").unwrap(),
             PositiveTimeoutSecs::parse(45.0).unwrap(),
             PositiveTimeoutSecs::parse(15.0).unwrap(),
         )
@@ -2139,7 +2139,7 @@ mod tests {
         assert!(empty.session().is_none());
         assert!(empty.plugin_url().is_none());
         assert!(empty.plugin_configuration().is_none());
-        assert_eq!(empty.pipe_name().as_str(), "ai_approval");
+        assert_eq!(empty.pipe_name().as_str(), "yamcp");
         assert_eq!(empty.approval_timeout().as_secs_f64(), 120.0);
         assert_eq!(empty.action_timeout().as_secs_f64(), 15.0);
         assert_eq!(empty.read_approval_mode(), ReadApprovalMode::Zellij);
@@ -2200,7 +2200,7 @@ mod tests {
     #[test]
     fn jsonrpc_methods_annotations_and_error_paths_mcdc() {
         let srv = make_server(test_config(), vec![]);
-        assert_eq!(srv.config().pipe_name().as_str(), "ai_approval");
+        assert_eq!(srv.config().pipe_name().as_str(), "yamcp");
 
         // Non-object JSON -> -32600
         let non_obj = srv.handle_message(json!([1, 2])).unwrap();
@@ -2493,11 +2493,11 @@ mod tests {
                 "work",
                 "pipe",
                 "--name",
-                "ai_approval",
+                "yamcp",
                 "--plugin",
                 "file:/opt/plugin.wasm",
                 "--plugin-configuration",
-                "pipe_name=ai_approval",
+                "pipe_name=yamcp",
             ]
         );
         let stdin_raw = call.stdin.as_deref().unwrap();
@@ -2566,7 +2566,7 @@ mod tests {
             )],
         );
         assert_eq!(srv2.call_tool("send_command", &args).unwrap()["isError"], false);
-        assert_eq!(srv2.runner.calls()[0].args, vec!["pipe", "--name", "ai_approval"]);
+        assert_eq!(srv2.runner.calls()[0].args, vec!["pipe", "--name", "yamcp"]);
     }
 
     #[test]
@@ -2817,7 +2817,7 @@ mod tests {
         assert_eq!(entries[3].payload.as_deref(), Some("echo hi"));
         assert_eq!(entries[3].press_enter, Some(true));
         assert_eq!(entries[3].request_id.as_deref(), Some("req-abc"));
-        assert_eq!(entries[3].pipe_name.as_deref(), Some("ai_approval"));
+        assert_eq!(entries[3].pipe_name.as_deref(), Some("yamcp"));
 
         assert_eq!(entries[4].outcome, AuditOutcome::ApprovedAuto);
         assert_eq!(entries[5].outcome, AuditOutcome::Rejected);
@@ -3599,7 +3599,7 @@ mod tests {
             Some(SessionName::parse("work").unwrap()),
             Some(CliArgValue::parse("url", "file:/opt/plugin.wasm").unwrap()),
             None,
-            PipeName::parse("ai_approval").unwrap(),
+            PipeName::parse("yamcp").unwrap(),
             PositiveTimeoutSecs::parse(30.0).unwrap(),
             PositiveTimeoutSecs::parse(15.0).unwrap(),
         );
@@ -3655,11 +3655,11 @@ mod tests {
                 "work",
                 "pipe",
                 "--name",
-                "ai_approval",
+                "yamcp",
                 "--plugin",
                 "file:/opt/plugin.wasm",
                 "--plugin-configuration",
-                "pipe_name=ai_approval",
+                "pipe_name=yamcp",
             ]
         );
         let ls_wire: WireApprovalRequest =
@@ -3770,7 +3770,7 @@ mod tests {
         ];
         for (idx, (ev, out)) in expected_z.iter().enumerate() {
             assert_eq!((audit_z[idx].event, audit_z[idx].outcome), (*ev, *out), "mismatch at {idx}");
-            assert_eq!(audit_z[idx].pipe_name.as_deref(), Some("ai_approval"));
+            assert_eq!(audit_z[idx].pipe_name.as_deref(), Some("yamcp"));
             assert_eq!(audit_z[idx].request_id.as_deref(), Some("req-abc"));
         }
 
@@ -3871,11 +3871,11 @@ mod tests {
     fn windows_plugin_uri_exe_bin_and_crlf_output_handling() {
         // 1. McpConfig accepts Windows file:/C:/... plugin URI and zellij.exe / full .exe path
         let win_uri =
-            "file:/C:/Users/alice/AppData/Roaming/Zellij/config/plugins/zellij-ai-approval.wasm";
+            "file:/C:/Users/alice/AppData/Roaming/Zellij/config/plugins/zellij-yamcp.wasm";
         let cfg = McpConfig::from_lookup(|k| match k {
             "ZELLIJ_BIN" => Some(r"C:\Program Files\Zellij\zellij.exe".into()),
             "ZELLIJ_PLUGIN_URL" => Some(win_uri.into()),
-            "ZELLIJ_PIPE_NAME" => Some("ai_approval".into()),
+            "ZELLIJ_PIPE_NAME" => Some("yamcp".into()),
             _ => None,
         })
         .unwrap();
@@ -3902,11 +3902,11 @@ mod tests {
             vec![
                 "pipe",
                 "--name",
-                "ai_approval",
+                "yamcp",
                 "--plugin",
                 win_uri,
                 "--plugin-configuration",
-                "pipe_name=ai_approval",
+                "pipe_name=yamcp",
             ]
         );
 

@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 
 /// Environment variable overriding the activity log path (or disabling it with
 /// `""`, `"none"`, or `"off"`).
-pub const AUDIT_LOG_ENV: &str = "ZELLIJ_AI_APPROVAL_LOG";
+pub const AUDIT_LOG_ENV: &str = "ZELLIJ_YAMCP_LOG";
 
 /// Subdirectory under `$XDG_STATE_HOME`, `$HOME/.local/state`, or `%LOCALAPPDATA%`.
-pub const DEFAULT_STATE_SUBDIR: &str = "zellij-ai-approval";
+pub const DEFAULT_STATE_SUBDIR: &str = "zellij-yamcp";
 
 /// Default log filename inside the state directory.
 pub const DEFAULT_LOG_FILENAME: &str = "activity.jsonl";
@@ -186,12 +186,12 @@ pub enum AuditLogTarget {
 /// the current host platform's path rules.
 ///
 /// Precedence:
-/// 1. `ZELLIJ_AI_APPROVAL_LOG`:
+/// 1. `ZELLIJ_YAMCP_LOG`:
 ///    - `""`, `"none"`, or `"off"` (case-insensitive) -> [`AuditLogTarget::Disabled`]
 ///    - otherwise -> validated absolute [`AuditLogPath`]
-/// 2. `$XDG_STATE_HOME/zellij-ai-approval/activity.jsonl`
-/// 3. `$HOME/.local/state/zellij-ai-approval/activity.jsonl`
-/// 4. `%LOCALAPPDATA%\zellij-ai-approval\activity.jsonl`
+/// 2. `$XDG_STATE_HOME/zellij-yamcp/activity.jsonl`
+/// 3. `$HOME/.local/state/zellij-yamcp/activity.jsonl`
+/// 4. `%LOCALAPPDATA%\zellij-yamcp\activity.jsonl`
 pub fn resolve_audit_log_target<F>(lookup: F) -> Result<AuditLogTarget, AuditConfigError>
 where
     F: Fn(&str) -> Option<String>,
@@ -800,7 +800,7 @@ mod tests {
             xdg,
             AuditLogTarget::File(
                 AuditLogPath::parse_for(
-                    "/var/state/zellij-ai-approval/activity.jsonl",
+                    "/var/state/zellij-yamcp/activity.jsonl",
                     PathPlatform::Unix
                 )
                 .unwrap()
@@ -818,7 +818,7 @@ mod tests {
             home,
             AuditLogTarget::File(
                 AuditLogPath::parse_for(
-                    "/home/alice/.local/state/zellij-ai-approval/activity.jsonl",
+                    "/home/alice/.local/state/zellij-yamcp/activity.jsonl",
                     PathPlatform::Unix
                 )
                 .unwrap()
@@ -836,7 +836,7 @@ mod tests {
             local,
             AuditLogTarget::File(
                 AuditLogPath::parse_for(
-                    "/var/local/zellij-ai-approval/activity.jsonl",
+                    "/var/local/zellij-yamcp/activity.jsonl",
                     PathPlatform::Unix
                 )
                 .unwrap()
@@ -891,8 +891,8 @@ mod tests {
     fn windows_audit_path_resolution_and_icacls_helpers_mcdc() {
         // Valid Windows drive-prefixed paths with backslashes and forward slashes
         for good in [
-            r"C:\Users\alice\AppData\Local\zellij-ai-approval\activity.jsonl",
-            "C:/Users/alice/AppData/Local/zellij-ai-approval/activity.jsonl",
+            r"C:\Users\alice\AppData\Local\zellij-yamcp\activity.jsonl",
+            "C:/Users/alice/AppData/Local/zellij-yamcp/activity.jsonl",
             r"d:\logs\activity.jsonl",
             "z:/a/b.jsonl",
         ] {
@@ -940,7 +940,7 @@ mod tests {
             win_default,
             AuditLogTarget::File(
                 AuditLogPath::parse_for(
-                    r"C:\Users\alice\AppData\Local\zellij-ai-approval\activity.jsonl",
+                    r"C:\Users\alice\AppData\Local\zellij-yamcp\activity.jsonl",
                     PathPlatform::Windows,
                 )
                 .unwrap()
@@ -958,7 +958,7 @@ mod tests {
             win_home,
             AuditLogTarget::File(
                 AuditLogPath::parse_for(
-                    r"C:\Users\alice\.local\state\zellij-ai-approval\activity.jsonl",
+                    r"C:\Users\alice\.local\state\zellij-yamcp\activity.jsonl",
                     PathPlatform::Windows,
                 )
                 .unwrap()
@@ -976,14 +976,14 @@ mod tests {
             win_xdg,
             AuditLogTarget::File(
                 AuditLogPath::parse_for(
-                    r"D:/state\zellij-ai-approval\activity.jsonl",
+                    r"D:/state\zellij-yamcp\activity.jsonl",
                     PathPlatform::Windows,
                 )
                 .unwrap()
             )
         );
 
-        // Explicit ZELLIJ_AI_APPROVAL_LOG takes precedence over all defaults
+        // Explicit ZELLIJ_YAMCP_LOG takes precedence over all defaults
         win_env.insert(AUDIT_LOG_ENV, "E:/custom/audit.jsonl");
         let win_explicit = resolve_audit_log_target_for(
             |k| win_env.get(k).map(|v| (*v).to_string()),
@@ -1038,28 +1038,28 @@ mod tests {
 
         // build_icacls_args for Directory and File
         let dir_args = build_icacls_args(
-            Path::new(r"C:\Users\alice\AppData\Local\zellij-ai-approval"),
+            Path::new(r"C:\Users\alice\AppData\Local\zellij-yamcp"),
             r"CORP\alice",
             WindowsAclTarget::Directory,
         );
         assert_eq!(
             dir_args,
             vec![
-                OsString::from(r"C:\Users\alice\AppData\Local\zellij-ai-approval"),
+                OsString::from(r"C:\Users\alice\AppData\Local\zellij-yamcp"),
                 OsString::from("/inheritance:r"),
                 OsString::from("/grant:r"),
                 OsString::from(r"CORP\alice:(OI)(CI)F"),
             ]
         );
         let file_args = build_icacls_args(
-            Path::new(r"C:\Users\alice\AppData\Local\zellij-ai-approval\activity.jsonl"),
+            Path::new(r"C:\Users\alice\AppData\Local\zellij-yamcp\activity.jsonl"),
             "alice",
             WindowsAclTarget::File,
         );
         assert_eq!(
             file_args,
             vec![
-                OsString::from(r"C:\Users\alice\AppData\Local\zellij-ai-approval\activity.jsonl"),
+                OsString::from(r"C:\Users\alice\AppData\Local\zellij-yamcp\activity.jsonl"),
                 OsString::from("/inheritance:r"),
                 OsString::from("/grant:r"),
                 OsString::from("alice:F"),
@@ -1099,7 +1099,7 @@ mod tests {
             timestamp: format_utc_rfc3339(1_000),
             event: AuditEvent::SendCommand,
             session: Some("demo".into()),
-            pipe_name: Some("ai_approval".into()),
+            pipe_name: Some("yamcp".into()),
             request_id: Some("req-1".into()),
             pane_id: Some("terminal_1".into()),
             press_enter: Some(true),
@@ -1214,7 +1214,7 @@ mod tests {
             timestamp: format_utc_rfc3339(1_000),
             event: AuditEvent::SendCommand,
             session: Some("demo".into()),
-            pipe_name: Some("ai_approval".into()),
+            pipe_name: Some("yamcp".into()),
             request_id: Some("req-1".into()),
             pane_id: Some("terminal_1".into()),
             press_enter: Some(true),
