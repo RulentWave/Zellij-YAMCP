@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-build:
+    name: Test, Clippy, Release Builds & Live Zellij E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + wasm32-wasip1 + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+          components: clippy
+
+      - name: Run Clippy (host --lib --bins --all-features strict gate)
+        run: >
+          cargo clippy --lib --bins --all-features --
+          -D warnings
+          -D clippy::wildcard_enum_match_arm
+          -D clippy::match_wildcard_for_single_variants
+          -D clippy::unwrap_used
+          -D clippy::indexing_slicing
+
+      - name: Run Clippy (wasm32-wasip1 strict gate)
+        run: >
+          cargo clippy --target wasm32-wasip1 --bin zellij-ai-approval --
+          -D warnings
+          -D clippy::wildcard_enum_match_arm
+          -D clippy::match_wildcard_for_single_variants
+          -D clippy::unwrap_used
+          -D clippy::indexing_slicing
+
+      - name: Run Rust unit & integration tests
+        run: cargo test --all-targets --all-features
+
+      - name: Build native MCP server release binary
+        run: cargo build --release --bin zellij-ai-approval-mcp
+
+      - name: Build Zellij WASM plugin release binary
+        run: cargo build --target wasm32-wasip1 --release --bin zellij-ai-approval
+
+      - name: Validate install.sh syntax
+        run: bash -n install.sh
+
+      - name: Install Zellij 0.45.1 for live end-to-end tests
+        run: |
+          curl -fsSL https://github.com/zellij-org/zellij/releases/download/v0.45.1/zellij-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C /usr/local/bin
+          zellij --version
+
+      - name: Run live Zellij 0.45.1 integration tests
+        run: python3 tests/test_zellij_live.py -v
+
+  windows-check:
+    name: Windows Native Clippy, Tests & Release Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Clippy (Windows --lib --bins --all-features strict gate)
+        shell: bash
+        run: >
+          cargo clippy --lib --bins --all-features --
+          -D warnings
+          -D clippy::wildcard_enum_match_arm
+          -D clippy::match_wildcard_for_single_variants
+          -D clippy::unwrap_used
+          -D clippy::indexing_slicing
+
+      - name: Run Rust unit & integration tests (Windows)
+        shell: bash
+        run: cargo test --all-targets --all-features
+
+      - name: Build native MCP server release binary (Windows)
+        shell: bash
+        run: cargo build --release --bin zellij-ai-approval-mcp
+
+      - name: Validate install.ps1 PowerShell syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "install.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+
+  coverage:
+    name: Branch Coverage (cargo llvm-cov --branch)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly with llvm-tools-preview
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Measure branch coverage
+        run: cargo +nightly llvm-cov --branch --summary-only

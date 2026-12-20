@@ -1,0 +1,44 @@
+// Zellij layout template for AI Terminal with the Approval Gate plugin.
+//
+// Recommended: run ./install.sh to render this layout with your literal $HOME path
+// into ~/.config/zellij/layouts/ai-approval.kdl, then launch with:
+//   zellij --new-session-with-layout ~/.config/zellij/layouts/ai-approval.kdl
+//   zellij --session <session> --new-session-with-layout ~/.config/zellij/layouts/ai-approval.kdl
+//
+// If using this file directly, replace the `location` URL below with the literal
+// absolute path to your compiled `zellij-ai-approval.wasm`.
+
+layout {
+    default_tab_template {
+        pane size=1 borderless=true {
+            plugin location="zellij:tab-bar"
+        }
+        children
+        pane size=1 borderless=true {
+            plugin location="zellij:status-bar"
+        }
+    }
+
+    tab name="ai-workspace" focus=true {
+        pane split_direction="vertical" {
+            // Left: agent / shell workspace terminal panes
+            pane split_direction="horizontal" size="62%" {
+                pane name="shell" focus=true {
+                    // Normal interactive shell
+                }
+                pane name="logs" size="35%" {
+                    // Secondary terminal pane for servers, builds, or logs
+                }
+            }
+
+            // Right: persistent AI Approval Gate plugin pane
+            pane size="38%" name="AI Approval Gate" {
+                plugin location="file:/path/to/zellij-ai-approval.wasm" {
+                    pipe_name "ai_approval"
+                    // Optional: start with auto-approve enabled ("true", "1", or "yes")
+                    // auto_approve "true"
+                }
+            }
+        }
+    }
+}
