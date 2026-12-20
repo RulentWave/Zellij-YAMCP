@@ -66,14 +66,9 @@ layout {
 
     tab name="ai-workspace" focus=true {
         pane split_direction="vertical" {
-            // Left: agent / shell workspace terminal panes
-            pane split_direction="horizontal" size="62%" {
-                pane name="shell" focus=true {
-                    // Normal interactive shell
-                }
-                pane name="logs" size="35%" {
-                    // Secondary terminal pane for servers, builds, or logs
-                }
+            // Left: agent / shell workspace terminal pane
+            pane size="62%" focus=true {
+                // Normal interactive shell
             }
 
             // Right: persistent AI Approval Gate plugin pane
