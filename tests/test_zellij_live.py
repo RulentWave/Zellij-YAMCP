@@ -576,16 +576,18 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
                 _wait_until(
                     lambda: (
                         token in self.sess.pty_text()
-                        and "send_text" in self.sess.pty_text()
-                        and "+ read" in self.sess.pty_text()
+                        and ("send_text" in self.sess.pty_text() or "Action: text" in self.sess.pty_text())
+                        and ("+ read" in self.sess.pty_text() or "+read" in self.sess.pty_text())
+                        and "250ms" in self.sess.pty_text()
                     ),
                     timeout=8.0,
                     desc="send_text request to appear with send_text and post-read indicator",
                 )
             except AssertionError as exc:
+                snapshot = self.sess.pty_text()[-1200:]
                 self.sess.focus_plugin_pane()
                 self.sess.send_raw(b"n")
-                raise AssertionError(f"{exc}\nPTY:\n{self.sess.pty_text()[-1200:]}") from exc
+                raise AssertionError(f"{exc}\nPTY:\n{snapshot}") from exc
             self.sess.focus_plugin_pane()
             self.sess.send_raw(b"y")
             res = fut.result(timeout=10.0)
