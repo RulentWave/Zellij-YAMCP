@@ -517,9 +517,16 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             res = fut.result(timeout=10.0)
 
         self.assertFalse(res["isError"], res)
-        decision = json.loads(res["content"][0]["text"])
-        self.assertTrue(decision["approved"], decision)
+        payload = json.loads(res["content"][0]["text"])
+        decision = payload["decision"]
+        observation = payload["observation"]
+        self.assertEqual(decision["status"], "approved", payload)
+        self.assertEqual(decision["mode"], "manual", payload)
         self.assertEqual(decision["pane_id"], self.shell_pane_id)
+        self.assertEqual(observation["status"], "ok", payload)
+        self.assertEqual(observation["pane_id"], self.shell_pane_id)
+        self.assertEqual(observation["byte_len"], len(observation["output"].encode("utf-8")))
+        self.assertTrue(observation["output"].strip(), payload)
 
         _wait_until(
             lambda: marker_file.exists() and token in marker_file.read_text(encoding="utf-8"),
@@ -548,8 +555,9 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             res = fut.result(timeout=10.0)
 
         self.assertFalse(res["isError"], res)
-        decision = json.loads(res["content"][0]["text"])
-        self.assertFalse(decision["approved"], decision)
+        payload = json.loads(res["content"][0]["text"])
+        self.assertEqual(payload["decision"]["status"], "rejected", payload)
+        self.assertEqual(payload["observation"]["status"], "skipped", payload)
         time.sleep(0.4)
         self.assertFalse(marker_file.exists(), "Rejected command must NOT execute!")
 
@@ -566,9 +574,13 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
 
             try:
                 _wait_until(
-                    lambda: token in self.sess.pty_text() and "send_text" in self.sess.pty_text(),
+                    lambda: (
+                        token in self.sess.pty_text()
+                        and "send_text" in self.sess.pty_text()
+                        and "+ read" in self.sess.pty_text()
+                    ),
                     timeout=8.0,
-                    desc="send_text request to appear with send_text indicator",
+                    desc="send_text request to appear with send_text and post-read indicator",
                 )
             except AssertionError as exc:
                 self.sess.focus_plugin_pane()
@@ -579,7 +591,9 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             res = fut.result(timeout=10.0)
 
         self.assertFalse(res["isError"], res)
-        self.assertTrue(json.loads(res["content"][0]["text"])["approved"])
+        payload = json.loads(res["content"][0]["text"])
+        self.assertEqual(payload["decision"]["status"], "approved", payload)
+        self.assertEqual(payload["observation"]["status"], "ok", payload)
 
         _wait_until(
             lambda: token in self.sess.dump_pane(self.shell_pane_id),
@@ -638,8 +652,8 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             self.sess.send_raw(b"\r")
             r1 = f1.result(timeout=10.0)
 
-        self.assertFalse(json.loads(r2["content"][0]["text"])["approved"])
-        self.assertTrue(json.loads(r1["content"][0]["text"])["approved"])
+        self.assertEqual(json.loads(r2["content"][0]["text"])["decision"]["status"], "rejected")
+        self.assertEqual(json.loads(r1["content"][0]["text"])["decision"]["status"], "approved")
         _wait_until(lambda: m1.exists(), timeout=5.0, desc="Q1 marker file")
         self.assertFalse(m2.exists(), "Q2 was rejected and must not execute")
 
@@ -663,7 +677,7 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
         )
         self.assertEqual(bad.returncode, 0, bad.stderr)
         data = json.loads(bad.stdout.strip().splitlines()[-1])
-        self.assertFalse(data["approved"])
+        self.assertEqual(data["status"], "rejected")
         self.assertIn("Invalid JSON", data.get("reason", ""))
 
         empty = self.sess.run_cli(
@@ -680,7 +694,7 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
         )
         self.assertEqual(empty.returncode, 0, empty.stderr)
         data_empty = json.loads(empty.stdout.strip().splitlines()[-1])
-        self.assertFalse(data_empty["approved"])
+        self.assertEqual(data_empty["status"], "rejected")
         self.assertIn("Empty payload", data_empty.get("reason", ""))
 
     def test_08_chained_command_formatted_and_executes_unmodified(self) -> None:
@@ -717,8 +731,8 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             res = fut.result(timeout=10.0)
 
         self.assertFalse(res["isError"], res)
-        decision = json.loads(res["content"][0]["text"])
-        self.assertTrue(decision["approved"], decision)
+        payload = json.loads(res["content"][0]["text"])
+        self.assertEqual(payload["decision"]["status"], "approved", payload)
 
         _wait_until(
             lambda: m1.exists() and m2.exists(),
@@ -763,7 +777,7 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             raise AssertionError(f"{exc}\nPTY:\n{self.sess.pty_text()[-1600:]}") from exc
 
         try:
-            # 3. Subsequent send_command immediately returns approved=True without pressing y/Enter.
+            # 3. Subsequent send_command immediately returns status='approved' (mode='auto') without pressing y/Enter.
             token = f"AUTO_{uuid.uuid4().hex[:8]}"
             marker_file = self.sess._tmpdir / f"{token}.txt"
             command = f"echo {token} > {marker_file}"
@@ -773,10 +787,12 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
                 "send_command", {"pane_id": self.shell_pane_id, "command": command}
             )
             self.assertFalse(res["isError"], res)
-            decision = json.loads(res["content"][0]["text"])
-            self.assertTrue(decision["approved"], decision)
-            self.assertTrue(decision.get("auto_approved"), decision)
+            payload = json.loads(res["content"][0]["text"])
+            decision = payload["decision"]
+            self.assertEqual(decision["status"], "approved", payload)
+            self.assertEqual(decision["mode"], "auto", payload)
             self.assertEqual(decision["pane_id"], self.shell_pane_id)
+            self.assertEqual(payload["observation"]["status"], "ok", payload)
 
             _wait_until(
                 lambda: marker_file.exists() and token in marker_file.read_text(encoding="utf-8"),
@@ -812,7 +828,7 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             )
             self.assertEqual(refused.returncode, 0, refused.stderr)
             refused_data = json.loads(refused.stdout.strip().splitlines()[-1])
-            self.assertFalse(refused_data["approved"], refused_data)
+            self.assertEqual(refused_data["status"], "rejected", refused_data)
             self.assertIn("Refused to write to plugin pane", refused_data.get("reason", ""))
         finally:
             # 5. Single 'a' turns auto-approve OFF immediately.
@@ -854,9 +870,10 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             res = fut.result(timeout=10.0)
 
         self.assertFalse(res["isError"], res)
-        decision = json.loads(res["content"][0]["text"])
-        self.assertTrue(decision["approved"], decision)
-        self.assertIsNone(decision.get("auto_approved"))
+        payload = json.loads(res["content"][0]["text"])
+        decision = payload["decision"]
+        self.assertEqual(decision["status"], "approved", payload)
+        self.assertEqual(decision["mode"], "manual", payload)
         _wait_until(
             lambda: man_file.exists() and man_token in man_file.read_text(encoding="utf-8"),
             timeout=5.0,
@@ -894,7 +911,7 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             res = fut.result(timeout=10.0)
 
         self.assertFalse(res["isError"], res)
-        self.assertFalse(json.loads(res["content"][0]["text"])["approved"])
+        self.assertEqual(json.loads(res["content"][0]["text"])["decision"]["status"], "rejected")
 
     def test_11_long_payload_scrolling_with_brackets(self) -> None:
         self.sess.clear_pty_log()
@@ -932,7 +949,7 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             res = fut.result(timeout=10.0)
 
         self.assertFalse(res["isError"], res)
-        self.assertFalse(json.loads(res["content"][0]["text"])["approved"])
+        self.assertEqual(json.loads(res["content"][0]["text"])["decision"]["status"], "rejected")
 
     def test_12_list_sessions_optional_session_param_and_nonexistent_pane(self) -> None:
         # 1. list_sessions discovers the live isolated Zellij session cleanly.
@@ -1307,7 +1324,9 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
                 self.sess.send_raw(b"n")
                 w_rej = fut.result(timeout=10.0)
                 self.assertFalse(w_rej["isError"], w_rej)
-                self.assertFalse(json.loads(w_rej["content"][0]["text"])["approved"])
+                w_rej_payload = json.loads(w_rej["content"][0]["text"])
+                self.assertEqual(w_rej_payload["decision"]["status"], "rejected", w_rej_payload)
+                self.assertEqual(w_rej_payload["observation"]["status"], "skipped", w_rej_payload)
 
                 # 5. Press 'c' to revoke all session read grants -> read_pane prompts again!
                 self.sess.clear_pty_log()

@@ -7,8 +7,8 @@
 use crate::format::{analyze_payload, render_formatted_command};
 use crate::protocol::{
     AnsiMode, AnyPaneId, ApprovalDecision, ApprovalMode, ApprovalQueue, DecisionOutcome,
-    PendingItem, PipeName, QueueLimit, ReadAction, ReadGrant, ReadScope, RequestCategory,
-    RequestKind, SanitizedText, SendMode, SessionReadGrants, TerminalPaneId,
+    PendingItem, PipeName, PostActionCapture, QueueLimit, ReadAction, ReadGrant, ReadScope,
+    RequestCategory, RequestKind, SanitizedText, SendMode, SessionReadGrants, TerminalPaneId,
     ValidatedApprovalRequest, WireApprovalRequest, DEFAULT_PIPE_NAME, MAX_WIRE_MESSAGE_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -369,6 +369,7 @@ impl PluginState {
                 pane_id,
                 payload,
                 mode,
+                ..
             } => {
                 host.write_chars_to_terminal(*pane_id, payload.as_str());
                 if mode.press_enter() {
@@ -1189,11 +1190,14 @@ impl PluginState {
                 let detail_budget = max_rows.saturating_sub(lines.len() + footer_reserve);
 
                 match req.kind() {
-                    RequestKind::Write { payload, mode, .. } => {
-                        let mode_str = match mode {
-                            SendMode::Command => format!("{YELLOW}cmd (+Enter){RESET}"),
-                            SendMode::Text => format!("{CYAN}send_text (no Enter){RESET}"),
-                        };
+                    RequestKind::Write {
+                        payload,
+                        mode,
+                        capture_after,
+                        ..
+                    } => {
+                        let action_line =
+                            format_write_action_line(*mode, *capture_after, width);
 
                         let analysis = analyze_payload(payload.as_str());
                         let newline_in_text =
@@ -1230,7 +1234,7 @@ impl PluginState {
                             lines.push(format!("{BOLD} Target:{RESET} {target_label}"));
                         }
                         if detail_budget >= 2 {
-                            lines.push(format!("{BOLD} Action:{RESET} {mode_str}"));
+                            lines.push(action_line);
                         }
                         if let Some(warn) = warning_banner {
                             if lines.len() < max_rows.saturating_sub(footer_reserve) {
@@ -1404,6 +1408,86 @@ impl PluginState {
     }
 }
 
+fn format_write_action_line(
+    mode: SendMode,
+    capture_after: PostActionCapture,
+    width: usize,
+) -> String {
+    let (
+        mode_full_plain,
+        mode_full_styled,
+        mode_med_plain,
+        mode_med_styled,
+        mode_short_plain,
+        mode_short_styled,
+    ) = match mode {
+        SendMode::Command => (
+            "cmd (+Enter)",
+            format!("{YELLOW}cmd (+Enter){RESET}"),
+            "cmd (+Enter)",
+            format!("{YELLOW}cmd (+Enter){RESET}"),
+            "cmd",
+            format!("{YELLOW}cmd{RESET}"),
+        ),
+        SendMode::Text => (
+            "send_text (no Enter)",
+            format!("{CYAN}send_text (no Enter){RESET}"),
+            "send_text",
+            format!("{CYAN}send_text{RESET}"),
+            "text",
+            format!("{CYAN}text{RESET}"),
+        ),
+    };
+
+    match capture_after {
+        PostActionCapture::Disabled => {
+            let full_plain = format!(" Action: {mode_full_plain}");
+            if full_plain.chars().count() <= width {
+                return format!("{BOLD} Action:{RESET} {mode_full_styled}");
+            }
+            let med_plain = format!(" Action: {mode_med_plain}");
+            if med_plain.chars().count() <= width {
+                return format!("{BOLD} Action:{RESET} {mode_med_styled}");
+            }
+            let short_plain = format!(" Action: {mode_short_plain}");
+            if short_plain.chars().count() <= width {
+                return format!("{BOLD} Action:{RESET} {mode_short_styled}");
+            }
+            truncate_chars(&short_plain, width)
+        }
+        PostActionCapture::AfterDelay { delay_ms } => {
+            let ms = delay_ms.get();
+            let full_plain = format!(" Action: {mode_full_plain} + read screen after {ms}ms");
+            if full_plain.chars().count() <= width {
+                return format!(
+                    "{BOLD} Action:{RESET} {mode_full_styled} {CYAN}+ read screen after {ms}ms{RESET}"
+                );
+            }
+            let med_plain = format!(" Action: {mode_med_plain} + read ({ms}ms)");
+            if med_plain.chars().count() <= width {
+                return format!(
+                    "{BOLD} Action:{RESET} {mode_med_styled} {CYAN}+ read ({ms}ms){RESET}"
+                );
+            }
+            let short_plain = format!(" Action: {mode_short_plain} +read {ms}ms");
+            if short_plain.chars().count() <= width {
+                return format!(
+                    "{BOLD} Action:{RESET} {mode_short_styled} {CYAN}+read {ms}ms{RESET}"
+                );
+            }
+            let compact_plain = format!(" {mode_short_plain} +read {ms}ms");
+            if compact_plain.chars().count() <= width {
+                return format!(" {mode_short_styled} {CYAN}+read {ms}ms{RESET}");
+            }
+            let tiny_plain = format!(" {mode_short_plain} +read");
+            if tiny_plain.chars().count() <= width {
+                return format!(" {mode_short_styled} {CYAN}+read{RESET}");
+            }
+            truncate_chars(&tiny_plain, width)
+        }
+    }
+}
+
 fn wrap_plain(s: &str, max_chars: usize) -> Vec<String> {
     let width = max_chars.max(1);
     let chars: Vec<char> = s.chars().collect();
@@ -1459,6 +1543,7 @@ pub fn default_pipe_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{ApprovalModeUsed, CaptureDelayMs};
     use serde_json::json;
     use std::cell::RefCell;
 
@@ -1631,9 +1716,9 @@ mod tests {
         ));
         let dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(dec.id, "req-p");
-        assert!(!dec.approved);
-        assert!(dec.reason.unwrap().contains("Refused to write to plugin pane"));
+        assert_eq!(dec.id(), "req-p");
+        assert!(!dec.is_approved());
+        assert!(dec.reason().unwrap().contains("Refused to write to plugin pane"));
 
         // Already-expired request rejected immediately
         let expired_payload = json!({
@@ -1652,8 +1737,9 @@ mod tests {
         ));
         let exp_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert!(!exp_dec.approved);
-        assert!(exp_dec.reason.unwrap().contains("expired"));
+        assert!(!exp_dec.is_approved());
+        assert!(matches!(exp_dec, ApprovalDecision::Expired { .. }));
+        assert!(exp_dec.reason().unwrap().contains("expired"));
 
         // Valid request queues and blocks pipe; trailing EOF on STILL-PENDING pipe is ignored!
         let ok1 = json!({
@@ -1772,7 +1858,7 @@ mod tests {
         assert_eq!(host.written_bytes, vec![(TerminalPaneId::new(1), b"\r".to_vec())]);
         let auto_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(auto_dec.auto_approved, Some(true));
+        assert_eq!(auto_dec.approval_mode(), Some(ApprovalModeUsed::Auto));
 
         // Single 'a' disables auto-approve immediately
         state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
@@ -2243,17 +2329,17 @@ mod tests {
         assert!(host.written_bytes.is_empty(), "Read accept MUST NOT write bytes!");
         let ls_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(ls_dec.id, "r-ls");
-        assert!(ls_dec.approved);
-        assert_eq!(ls_dec.pane_id, "");
-        assert_eq!(ls_dec.auto_approved, None);
+        assert_eq!(ls_dec.id(), "r-ls");
+        assert!(ls_dec.is_approved());
+        assert_eq!(ls_dec.pane_id(), "");
+        assert_eq!(ls_dec.approval_mode(), Some(ApprovalModeUsed::Manual));
 
         // Next item is r-lp -> Reject -> approved=false, ZERO writes!
         state.handle_key(&mut host, PluginKey::Reject);
         let lp_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(lp_dec.id, "r-lp");
-        assert!(!lp_dec.approved);
+        assert_eq!(lp_dec.id(), "r-lp");
+        assert!(!lp_dec.is_approved());
         assert!(host.written_chars.is_empty());
 
         // Accept remaining 3 items (r-lp-def, r-rp-full, r-rp-plug) -> all approved, ZERO writes!
@@ -2261,8 +2347,8 @@ mod tests {
             state.handle_key(&mut host, PluginKey::Accept);
             let dec: ApprovalDecision =
                 serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-            assert_eq!(dec.id, expected_id);
-            assert!(dec.approved);
+            assert_eq!(dec.id(), expected_id);
+            assert!(dec.is_approved());
         }
         assert!(state.queue().is_empty());
         assert!(host.written_chars.is_empty());
@@ -2296,9 +2382,10 @@ mod tests {
         assert!(state.handle_timer(&mut host));
         let exp_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(exp_dec.id, "r-exp");
-        assert!(!exp_dec.approved);
-        assert!(exp_dec.reason.unwrap().contains("expired"));
+        assert_eq!(exp_dec.id(), "r-exp");
+        assert!(!exp_dec.is_approved());
+        assert!(matches!(exp_dec, ApprovalDecision::Expired { .. }));
+        assert!(exp_dec.reason().unwrap().contains("expired"));
         assert!(host.written_chars.is_empty());
 
         // Already-expired Read request rejected immediately
@@ -2317,11 +2404,11 @@ mod tests {
         );
         let old_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(old_dec.id, "r-old");
-        assert!(!old_dec.approved);
+        assert_eq!(old_dec.id(), "r-old");
+        assert!(!old_dec.is_approved());
         assert!(host.written_chars.is_empty());
 
-        // Auto-Approve ON: Read request immediately replies approved=true, auto_approved=true, ZERO writes!
+        // Auto-Approve ON: Read request immediately replies status=approved, mode=auto, ZERO writes!
         state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
         state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
         assert!(state.approval_mode().is_auto());
@@ -2341,10 +2428,10 @@ mod tests {
         );
         let auto_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(auto_dec.id, "r-auto");
-        assert!(auto_dec.approved);
-        assert_eq!(auto_dec.auto_approved, Some(true));
-        assert_eq!(auto_dec.pane_id, "terminal_1");
+        assert_eq!(auto_dec.id(), "r-auto");
+        assert!(auto_dec.is_approved());
+        assert_eq!(auto_dec.approval_mode(), Some(ApprovalModeUsed::Auto));
+        assert_eq!(auto_dec.pane_id(), "terminal_1");
         assert!(host.written_chars.is_empty(), "Auto-approved Read MUST NOT write chars!");
         assert!(host.written_bytes.is_empty(), "Auto-approved Read MUST NOT write bytes!");
 
@@ -2363,9 +2450,9 @@ mod tests {
         );
         let inv_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(inv_dec.id, "r-invalid");
-        assert!(!inv_dec.approved);
-        assert!(inv_dec.reason.unwrap().contains("pane_id"));
+        assert_eq!(inv_dec.id(), "r-invalid");
+        assert!(!inv_dec.is_approved());
+        assert!(inv_dec.reason().unwrap().contains("pane_id"));
     }
 
     #[test]
@@ -2424,16 +2511,16 @@ mod tests {
         assert_eq!(state.status_message(), Some("Allowed for session: list_sessions"));
         let dec_ls: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(dec_ls.id, "r-ls-1");
-        assert!(dec_ls.approved);
-        assert_eq!(dec_ls.auto_approved, Some(true));
+        assert_eq!(dec_ls.id(), "r-ls-1");
+        assert!(dec_ls.is_approved());
+        assert_eq!(dec_ls.approval_mode(), Some(ApprovalModeUsed::Session));
 
         state.handle_key(&mut host, PluginKey::AllowForSession);
         assert_eq!(state.status_message(), Some("Allowed for session: list_panes (work)"));
         let dec_lp: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(dec_lp.id, "r-lp-1");
-        assert!(dec_lp.approved);
+        assert_eq!(dec_lp.id(), "r-lp-1");
+        assert!(dec_lp.is_approved());
 
         state.handle_key(&mut host, PluginKey::AllowForSession);
         assert_eq!(
@@ -2442,8 +2529,8 @@ mod tests {
         );
         let dec_rp: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(dec_rp.id, "r-rp-1");
-        assert!(dec_rp.approved);
+        assert_eq!(dec_rp.id(), "r-rp-1");
+        assert!(dec_rp.is_approved());
 
         assert!(state.queue().is_empty());
         assert_eq!(state.session_read_grants().len(), 3);
@@ -2479,9 +2566,9 @@ mod tests {
             );
             let dec: ApprovalDecision =
                 serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-            assert_eq!(dec.id, expected_id);
-            assert!(dec.approved);
-            assert_eq!(dec.auto_approved, Some(true));
+            assert_eq!(dec.id(), expected_id);
+            assert!(dec.is_approved());
+            assert_eq!(dec.approval_mode(), Some(ApprovalModeUsed::Session));
         }
         assert!(state.queue().is_empty());
         assert_eq!(host.blocked.len(), blocked_before);
@@ -2633,9 +2720,9 @@ mod tests {
         assert!(state.queue().is_empty());
         let dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(dec.id, "r-exp-1");
-        assert!(!dec.approved);
-        assert!(dec.reason.unwrap().contains("expired"));
+        assert_eq!(dec.id(), "r-exp-1");
+        assert!(!dec.is_approved());
+        assert!(dec.reason().unwrap().contains("expired"));
 
         // 2. Post-sweep clock race on 's' (sweep sees 1_999, post-take check sees 2_000) -> NO grant, NO approval!
         host.now_ms = Some(1_000);
@@ -2659,7 +2746,7 @@ mod tests {
         assert!(state.status_message().unwrap().contains("Expired r-race"));
         let race_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert!(!race_dec.approved);
+        assert!(!race_dec.is_approved());
 
         // 3. Pressing 's' while ManualAutoArmed disarms AND grants/approves
         host.now_ms = Some(1_000);
@@ -2698,8 +2785,8 @@ mod tests {
         );
         let old_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(old_dec.id, "r-old-match");
-        assert!(!old_dec.approved);
+        assert_eq!(old_dec.id(), "r-old-match");
+        assert!(!old_dec.is_approved());
 
         // 5. Queue at limit (1/1 occupied by a Write): matching incoming read still succeeds immediately!
         let fill_write = req_json("w-full", "terminal_0", "ls", true);
@@ -2724,8 +2811,8 @@ mod tests {
         );
         let full_dec: ApprovalDecision =
             serde_json::from_str(host.outputs.last().unwrap().1.trim()).unwrap();
-        assert_eq!(full_dec.id, "r-when-full");
-        assert!(full_dec.approved);
+        assert_eq!(full_dec.id(), "r-when-full");
+        assert!(full_dec.is_approved());
         assert_eq!(state.queue().len(), 1); // write still queued
 
         // 6. Pressing 'c' while ManualAutoArmed disarms AND clears grants
@@ -2882,6 +2969,207 @@ mod tests {
                 joined.contains("Grants:1") || joined.contains("G:1"),
                 "expected grant badge in:\n{joined}"
             );
+        }
+    }
+
+    #[test]
+    fn write_render_shows_post_action_capture_indicator_across_modes_and_widths() {
+        let mut host = FakeHost {
+            now_ms: Some(1_000),
+            ..Default::default()
+        };
+
+        // Direct exhaustive width matrix for format_write_action_line
+        let captures = [
+            PostActionCapture::Disabled,
+            PostActionCapture::AfterDelay {
+                delay_ms: CaptureDelayMs::new(250).unwrap(),
+            },
+            PostActionCapture::AfterDelay {
+                delay_ms: CaptureDelayMs::new(5_000).unwrap(),
+            },
+        ];
+        for mode in [SendMode::Command, SendMode::Text] {
+            for capture in captures {
+                for width in [11, 16, 20, 24, 26, 36, 45, 60, 80] {
+                    let line = strip_ansi(&format_write_action_line(mode, capture, width));
+                    assert!(
+                        line.chars().count() <= width,
+                        "action line overflow ({mode:?}, {capture:?}, w={width}): {line:?}"
+                    );
+                    match capture {
+                        PostActionCapture::Disabled => {
+                            assert!(
+                                !line.contains("+ read") && !line.contains("+read"),
+                                "Disabled must not show post-read indicator ({mode:?}, w={width}): {line:?}"
+                            );
+                            if width >= 20 {
+                                assert!(
+                                    !line.contains("..."),
+                                    "Disabled must not truncate at w={width} ({mode:?}): {line:?}"
+                                );
+                            }
+                            if width >= 29 {
+                                let exp_mode = match mode {
+                                    SendMode::Command => "cmd (+Enter)",
+                                    SendMode::Text => "send_text (no Enter)",
+                                };
+                                assert!(line.contains(exp_mode), "w={width}: {line:?}");
+                            }
+                        }
+                        PostActionCapture::AfterDelay { delay_ms } => {
+                            let ms = delay_ms.get();
+                            assert!(
+                                line.contains("+read") || line.contains("+ read"),
+                                "AfterDelay must keep +read visible even at narrow w={width} ({mode:?}, {ms}ms): {line:?}"
+                            );
+                            if width >= 20 {
+                                assert!(
+                                    line.contains(&format!("{ms}ms")),
+                                    "AfterDelay must show delay '{ms}ms' at w={width} ({mode:?}): {line:?}"
+                                );
+                                assert!(
+                                    !line.contains("..."),
+                                    "AfterDelay must not truncate at w={width} ({mode:?}, {ms}ms): {line:?}"
+                                );
+                            }
+                            if width >= 60 {
+                                let expected = format!("+ read screen after {ms}ms");
+                                assert!(
+                                    line.contains(&expected),
+                                    "expected {expected:?} in {line:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full render_lines integration: AfterDelay vs Disabled queued write requests
+        let mut state = PluginState::default();
+        state.set_permission_status(PermissionStatus::Granted);
+        let with_capture = json!({
+            "id": "w-cap",
+            "pane_id": "terminal_1",
+            "text": "cargo test",
+            "press_enter": true,
+            "capture_after": {"mode": "after_delay", "delay_ms": 250}
+        })
+        .to_string();
+        let without_capture = json!({
+            "id": "w-nocap",
+            "pane_id": "terminal_1",
+            "text": "partial",
+            "press_enter": false,
+            "capture_after": {"mode": "disabled"}
+        })
+        .to_string();
+
+        state.handle_incoming_pipe(
+            &mut host,
+            IncomingPipeSource::Cli("p-cap".into()),
+            "yamcp",
+            Some(&with_capture),
+        );
+        state.handle_incoming_pipe(
+            &mut host,
+            IncomingPipeSource::Cli("p-nocap".into()),
+            "yamcp",
+            Some(&without_capture),
+        );
+
+        let view_cap = state
+            .render_lines(18, 80)
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            view_cap.contains("cmd (+Enter) + read screen after 250ms"),
+            "expected post-read indicator in:\n{view_cap}"
+        );
+
+        // Narrow render still shows compact +read indicator without overflow
+        let narrow_cap = state.render_lines(18, 28);
+        for line in narrow_cap.iter().map(|l| strip_ansi(l)) {
+            assert!(line.chars().count() <= 28, "overflow: {line:?}");
+        }
+        let narrow_joined = narrow_cap
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            narrow_joined.contains("+read 250ms") || narrow_joined.contains("+ read (250ms)"),
+            "expected compact post-read indicator in:\n{narrow_joined}"
+        );
+
+        // Switch to Disabled item -> no post-read indicator shown
+        state.handle_key(&mut host, PluginKey::SelectNext);
+        let view_nocap = state
+            .render_lines(18, 80)
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(view_nocap.contains("send_text (no Enter)"));
+        assert!(
+            !view_nocap.contains("+ read"),
+            "Disabled write must omit post-read indicator:\n{view_nocap}"
+        );
+    }
+
+    #[test]
+    fn format_write_action_line_width_sweep_invariants_20_to_120() {
+        let captures = [
+            PostActionCapture::Disabled,
+            PostActionCapture::AfterDelay {
+                delay_ms: CaptureDelayMs::new(1).unwrap(),
+            },
+            PostActionCapture::AfterDelay {
+                delay_ms: CaptureDelayMs::new(250).unwrap(),
+            },
+            PostActionCapture::AfterDelay {
+                delay_ms: CaptureDelayMs::new(5_000).unwrap(),
+            },
+        ];
+
+        for mode in [SendMode::Command, SendMode::Text] {
+            for capture in captures {
+                for width in 20..=120 {
+                    let rendered = strip_ansi(&format_write_action_line(mode, capture, width));
+                    let visible_len = rendered.chars().count();
+                    assert!(
+                        visible_len <= width,
+                        "overflow at w={width} ({mode:?}, {capture:?}): len={visible_len}, line={rendered:?}"
+                    );
+                    assert!(
+                        !rendered.contains("..."),
+                        "unexpected ellipsis truncation at w={width} ({mode:?}, {capture:?}): {rendered:?}"
+                    );
+
+                    match capture {
+                        PostActionCapture::Disabled => {
+                            assert!(
+                                !rendered.contains("+read") && !rendered.contains("+ read"),
+                                "Disabled must never show +read at w={width} ({mode:?}): {rendered:?}"
+                            );
+                        }
+                        PostActionCapture::AfterDelay { delay_ms } => {
+                            let ms_label = format!("{}ms", delay_ms.get());
+                            assert!(
+                                rendered.contains("+read") || rendered.contains("+ read"),
+                                "AfterDelay must always show +read at w={width} ({mode:?}, {ms_label}): {rendered:?}"
+                            );
+                            assert!(
+                                rendered.contains(&ms_label),
+                                "AfterDelay must always show '{ms_label}' at w={width} ({mode:?}): {rendered:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

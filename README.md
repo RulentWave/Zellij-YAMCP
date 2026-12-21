@@ -137,8 +137,8 @@ bind "Alt a" {
 | `list_sessions` | List running and exited Zellij sessions |
 | `list_panes` | List panes in a session (`session` optional) |
 | `read_pane` | Read visible screen or `full` scrollback from a pane (`session` optional) |
-| `send_command` | Propose a shell command and press Enter if approved (`session` optional) |
-| `send_text` | Propose raw text without pressing Enter if approved (`session` optional) |
+| `send_command` | Propose a shell command, press Enter if approved, and return the approval decision plus the pane's visible plain-text screen after a short delay (`session` and `wait_ms` optional) |
+| `send_text` | Propose raw text without pressing Enter if approved, and return the approval decision plus the pane's visible plain-text screen after a short delay (`session` and `wait_ms` optional) |
 
 ---
 
@@ -152,12 +152,13 @@ All environment variables on `zellij-yamcp-mcp` are optional except `ZELLIJ_PLUG
 | `ZELLIJ_SESSION` | *(auto)* | Pin a default session name if you prefer not to let the agent pick via `session` |
 | `ZELLIJ_READ_APPROVAL` | `zellij` | How read tools are approved: `zellij` (in-pane), `elicitation` (MCP prompt), or `client` (no extra prompt) |
 | `ZELLIJ_APPROVAL_TIMEOUT` | `120` | Seconds to wait for a decision before timing out |
+| `ZELLIJ_ACTION_READ_DELAY_MS` | `250` | Milliseconds (`0..=5000`) to wait after an approved `send_command`/`send_text` before capturing the pane's visible screen (`0` disables post-action capture; per-call `wait_ms` overrides) |
 | `ZELLIJ_YAMCP_LOG` | *(OS state dir)* | Custom path for the activity log, or `off` to disable logging |
 | `ZELLIJ_PIPE_NAME` | `yamcp` | Zellij pipe name (only change if you changed `pipe_name` in your layout) |
 
 ### Activity Log
 
-By default, tool activity (timestamp, session, pane, command/text, and decision — **never** `read_pane` screen contents) is logged with user-only permissions to:
+By default, tool activity (timestamp, session, pane, command/text, and decision — **never** pane screen contents) is logged with user-only permissions to:
 - **Linux / macOS:** `$XDG_STATE_HOME/zellij-yamcp/activity.jsonl` (or `~/.local/state/zellij-yamcp/activity.jsonl`)
 - **Windows:** `%LOCALAPPDATA%\zellij-yamcp\activity.jsonl`
 

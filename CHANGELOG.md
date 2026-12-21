@@ -5,6 +5,25 @@ All notable changes to `zellij-yamcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- **Merged Action → Observation Flow**: Approved `send_command` and `send_text` calls now wait briefly (`250ms` default, configurable via `ZELLIJ_ACTION_READ_DELAY_MS` or per-call `wait_ms` in `0..=5000`, where `0` disables capture) and return the target pane's visible plain-text screen alongside the approval decision in a single MCP tool call.
+- **Type-Safe Capture Policy**: Added `CaptureDelayMs` (`1..=5000`), tagged `PostActionCapture` (`disabled` | `after_delay`), and `Sleeper` test boundary in the MCP server.
+- **Plugin UI Read-Back Disclosure**: Queued write requests now show `+ read screen after <ms>ms` (with compact tiers keeping `+read` and `<ms>ms` visible down to 20 columns) when post-action capture is enabled.
+- **Regression Suites**: Added width-sweep invariant tests (`20..=120`) for `format_write_action_line` and an adversarial MCP parameter suite verifying bounded, sanitized error responses and audit entries.
+
+### Changed
+- **Breaking Wire Protocol**:
+  - Refactored `ApprovalDecision` from a flat struct (`approved`, `reason`, `auto_approved`) into a tagged enum (`status`: `approved` | `rejected` | `expired`, with `mode`: `manual` | `auto` | `session` on `approved`).
+  - Added `capture_after` to `WireWriteRequest` / `RequestKind::Write` so the approval UI explicitly reflects whether read-back is requested.
+  - Wrapped `send_command` and `send_text` MCP responses in `ActionResponse { decision, observation }` (`PostActionObservation`: `ok` | `error` | `skipped`). Capture failures after an approved write preserve `isError: false`.
+  - Rejected unexpected `mode: "session"` on write approvals as a protocol error (`isError: true`).
+
+### Fixed
+- Bounded and sanitized untrusted string snippets in `ProtocolError::Display`, `wait_ms` type errors, and invalid `pane_id` audit log entries (`SanitizedText::from_untrusted_bounded`, max 64 chars).
+- Recorded post-action screen captures as metadata-only `read_pane` audit entries (never logging raw screen contents).
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

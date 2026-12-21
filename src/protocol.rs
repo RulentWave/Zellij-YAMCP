@@ -36,9 +36,25 @@ pub const MAX_HISTORY: usize = 20;
 /// Default Zellij pipe name.
 pub const DEFAULT_PIPE_NAME: &str = "yamcp";
 
+/// Maximum character length for untrusted input snippets echoed in error
+/// messages or audit metadata.
+pub const MAX_ERROR_SNIPPET_CHARS: usize = 64;
+
 /// Environment variable selecting how read-only MCP tools (`list_sessions`,
 /// `list_panes`, `read_pane`) request human approval.
 pub const READ_APPROVAL_MODE_ENV: &str = "ZELLIJ_READ_APPROVAL";
+
+/// Default delay (milliseconds) before capturing the target pane's visible screen
+/// after an approved `send_command` or `send_text` action.
+pub const DEFAULT_POST_ACTION_DELAY_MS: u64 = 250;
+
+/// Maximum allowed post-action screen capture delay in milliseconds (5 seconds).
+pub const MAX_POST_ACTION_DELAY_MS: u64 = 5_000;
+
+/// Environment variable configuring the post-action screen capture delay in
+/// milliseconds (`0` disables post-action capture; `1..=5000` enables capture
+/// after that delay; unset/blank defaults to `250`).
+pub const POST_ACTION_DELAY_ENV: &str = "ZELLIJ_ACTION_READ_DELAY_MS";
 
 /// Typed validation and protocol errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +82,7 @@ pub enum ProtocolError {
     },
     InvalidReadApprovalMode(String),
     InvalidReadAction(String),
+    InvalidCaptureDelay(String),
 }
 
 impl fmt::Display for ProtocolError {
@@ -73,11 +90,13 @@ impl fmt::Display for ProtocolError {
         match self {
             Self::PluginPaneForbidden(raw) => write!(
                 f,
-                "Refused to write to plugin pane '{raw}'; only terminal panes are allowed."
+                "Refused to write to plugin pane '{}'; only terminal panes are allowed.",
+                SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
             ),
             Self::InvalidPaneId(raw) => write!(
                 f,
-                "Invalid pane_id '{raw}'. Expected 'terminal_<n>', 'plugin_<n>', or '<n>' with ASCII digits."
+                "Invalid pane_id '{}'. Expected 'terminal_<n>', 'plugin_<n>', or '<n>' with ASCII digits.",
+                SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
             ),
             Self::EmptyValue(field) => write!(f, "Parameter '{field}' must not be empty."),
             Self::MissingField(field) => write!(f, "Missing required parameter '{field}'."),
@@ -89,7 +108,8 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidTimeout(raw) => write!(
                 f,
-                "Invalid timeout '{raw}'. Expected a finite number > 0 and <= {MAX_TIMEOUT_SECS}."
+                "Invalid timeout '{}'. Expected a finite number > 0 and <= {MAX_TIMEOUT_SECS}.",
+                SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
             ),
             Self::InvalidQueueLimit { value, max } => {
                 write!(f, "Invalid queue limit {value}. Expected 1..={max}.")
@@ -99,11 +119,18 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidReadApprovalMode(raw) => write!(
                 f,
-                "Invalid {READ_APPROVAL_MODE_ENV} '{raw}'. Expected 'zellij', 'elicitation', or 'client'."
+                "Invalid {READ_APPROVAL_MODE_ENV} '{}'. Expected 'zellij', 'elicitation', or 'client'.",
+                SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
             ),
             Self::InvalidReadAction(raw) => write!(
                 f,
-                "Invalid read action '{raw}'. Expected 'list_sessions', 'list_panes', or 'read_pane'."
+                "Invalid read action '{}'. Expected 'list_sessions', 'list_panes', or 'read_pane'.",
+                SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
+            ),
+            Self::InvalidCaptureDelay(raw) => write!(
+                f,
+                "Invalid post-action capture delay '{}'. Expected an integer in 0..={MAX_POST_ACTION_DELAY_MS} (0 disables post-action screen capture).",
+                SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
             ),
         }
     }
@@ -255,6 +282,128 @@ impl SendMode {
             Self::Command
         } else {
             Self::Text
+        }
+    }
+}
+
+/// Validated strictly positive post-action screen capture delay in milliseconds
+/// (`1..=MAX_POST_ACTION_DELAY_MS`).
+///
+/// By construction, cannot represent `0` or values above `5_000` ms, making
+/// `PostActionCapture::AfterDelay { delay_ms: 0 }` unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CaptureDelayMs(u64);
+
+impl CaptureDelayMs {
+    /// Default capture delay (`250` ms).
+    pub const DEFAULT: Self = Self(DEFAULT_POST_ACTION_DELAY_MS);
+
+    /// Construct a validated delay in `1..=MAX_POST_ACTION_DELAY_MS`.
+    pub fn new(ms: u64) -> Result<Self, ProtocolError> {
+        if ms == 0 || ms > MAX_POST_ACTION_DELAY_MS {
+            return Err(ProtocolError::InvalidCaptureDelay(ms.to_string()));
+        }
+        Ok(Self(ms))
+    }
+
+    /// Underlying delay in milliseconds (`1..=5_000`).
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Lossless `Duration` conversion.
+    pub const fn as_duration(self) -> Duration {
+        Duration::from_millis(self.0)
+    }
+}
+
+impl fmt::Display for CaptureDelayMs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}ms", self.0)
+    }
+}
+
+impl Serialize for CaptureDelayMs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for CaptureDelayMs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u64::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Policy controlling whether an approved write (`send_command` / `send_text`)
+/// automatically captures the target pane's visible screen after a short delay.
+///
+/// Defaults to [`Self::Disabled`] when omitted on the raw wire (e.g. direct
+/// `zellij pipe` callers), while [`Self::default_after_delay`] (`250` ms) is the
+/// default for the MCP server and unset/blank `ZELLIJ_ACTION_READ_DELAY_MS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PostActionCapture {
+    #[default]
+    Disabled,
+    AfterDelay {
+        delay_ms: CaptureDelayMs,
+    },
+}
+
+impl PostActionCapture {
+    /// Default enabled capture policy (`AfterDelay { delay_ms: 250ms }`).
+    pub const fn default_after_delay() -> Self {
+        Self::AfterDelay {
+            delay_ms: CaptureDelayMs::DEFAULT,
+        }
+    }
+
+    /// Returns `true` if post-action screen capture is disabled.
+    pub const fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    /// Returns the validated delay if enabled, or `None` when disabled.
+    pub const fn delay_ms(self) -> Option<CaptureDelayMs> {
+        match self {
+            Self::Disabled => None,
+            Self::AfterDelay { delay_ms } => Some(delay_ms),
+        }
+    }
+
+    /// Parse a numeric millisecond delay (`0` => `Disabled`, `1..=5000` => `AfterDelay`,
+    /// `> 5000` => error).
+    pub fn parse_delay_ms(ms: u64) -> Result<Self, ProtocolError> {
+        if ms == 0 {
+            Ok(Self::Disabled)
+        } else {
+            Ok(Self::AfterDelay {
+                delay_ms: CaptureDelayMs::new(ms)?,
+            })
+        }
+    }
+
+    /// Parse an ASCII non-negative integer string into a [`PostActionCapture`].
+    /// Rejects empty strings, signs (`+`/`-`), decimals, Unicode digits, and values > 5000.
+    pub fn parse_str(raw: &str) -> Result<Self, ProtocolError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ProtocolError::InvalidCaptureDelay(raw.to_string()));
+        }
+        let parsed = trimmed
+            .parse::<u64>()
+            .map_err(|_| ProtocolError::InvalidCaptureDelay(raw.to_string()))?;
+        Self::parse_delay_ms(parsed)
+    }
+
+    /// Parse an optional environment variable value (`ZELLIJ_ACTION_READ_DELAY_MS`),
+    /// defaulting to [`Self::default_after_delay`] (`250` ms) when unset or blank.
+    pub fn parse_env(value: Option<&str>) -> Result<Self, ProtocolError> {
+        match value.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::default_after_delay()),
+            Some(raw) => Self::parse_str(raw),
         }
     }
 }
@@ -777,6 +926,39 @@ impl SanitizedText {
         Self(sanitize_impl(raw, true))
     }
 
+    /// Sanitize untrusted single-line text and bound the output to at most
+    /// `max_chars` characters (appending `"..."` when truncated), preventing
+    /// unbounded error/audit log amplification in O(`max_chars`) time/memory.
+    pub fn from_untrusted_bounded(raw: &str, max_chars: usize) -> Self {
+        let mut out = String::with_capacity(raw.len().min(max_chars));
+        let mut count = 0usize;
+        let mut truncated = false;
+        let mut scratch = String::with_capacity(16);
+
+        for ch in raw.chars() {
+            scratch.clear();
+            push_sanitized_char(&mut scratch, ch, false);
+            let piece_len = scratch.chars().count();
+            if count + piece_len > max_chars {
+                truncated = true;
+                break;
+            }
+            out.push_str(&scratch);
+            count += piece_len;
+        }
+
+        if truncated {
+            if max_chars <= 3 {
+                return Self(out.chars().take(max_chars).collect());
+            }
+            let keep = max_chars - 3;
+            let mut prefix: String = out.chars().take(keep).collect();
+            prefix.push_str("...");
+            return Self(prefix);
+        }
+        Self(out)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -786,24 +968,28 @@ impl SanitizedText {
     }
 }
 
+fn push_sanitized_char(out: &mut String, ch: char, tab_as_spaces: bool) {
+    match ch {
+        '\r' => out.push_str("\\r"),
+        '\n' => out.push_str("\\n"),
+        '\t' if tab_as_spaces => out.push_str("  "),
+        '\t' => out.push_str("\\t"),
+        c if c.is_control() => {
+            let code = u32::from(c);
+            out.push_str(&format!("\\x{code:02x}"));
+        }
+        c if is_dangerous_unicode_format(c) => {
+            let code = u32::from(c);
+            out.push_str(&format!("\\u{{{code:04X}}}"));
+        }
+        c => out.push(c),
+    }
+}
+
 fn sanitize_impl(raw: &str, tab_as_spaces: bool) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        match ch {
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            '\t' if tab_as_spaces => out.push_str("  "),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let code = u32::from(c);
-                out.push_str(&format!("\\x{code:02x}"));
-            }
-            c if is_dangerous_unicode_format(c) => {
-                let code = u32::from(c);
-                out.push_str(&format!("\\u{{{code:04X}}}"));
-            }
-            c => out.push(c),
-        }
+        push_sanitized_char(&mut out, ch, tab_as_spaces);
     }
     out
 }
@@ -927,6 +1113,7 @@ pub enum RequestKind {
         pane_id: TerminalPaneId,
         payload: BoundedPayload,
         mode: SendMode,
+        capture_after: PostActionCapture,
     },
     Read(ReadAction),
 }
@@ -1032,7 +1219,6 @@ impl SessionReadGrants {
 }
 
 /// Untrusted JSON wire DTO for write approval requests (`send_command` / `send_text`).
-/// Preserves full backward compatibility with the original wire schema.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WireWriteRequest {
     pub id: String,
@@ -1040,6 +1226,8 @@ pub struct WireWriteRequest {
     pub text: String,
     #[serde(default)]
     pub press_enter: bool,
+    #[serde(default, skip_serializing_if = "PostActionCapture::is_disabled")]
+    pub capture_after: PostActionCapture,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1202,6 +1390,7 @@ impl ValidatedApprovalRequest {
         pane_id: TerminalPaneId,
         payload: BoundedPayload,
         mode: SendMode,
+        capture_after: PostActionCapture,
         source: Option<SanitizedText>,
         expires_at_epoch_ms: Option<u64>,
     ) -> Self {
@@ -1211,6 +1400,7 @@ impl ValidatedApprovalRequest {
                 pane_id,
                 payload,
                 mode,
+                capture_after,
             },
             source,
             expires_at_epoch_ms,
@@ -1254,6 +1444,7 @@ impl ValidatedApprovalRequest {
                         pane_id,
                         payload,
                         mode,
+                        capture_after: w.capture_after,
                     },
                     source,
                     expires_at_epoch_ms,
@@ -1313,11 +1504,13 @@ impl ValidatedApprovalRequest {
                 pane_id,
                 payload,
                 mode,
+                capture_after,
             } => WireApprovalRequest::Write(WireWriteRequest {
                 id: self.id.as_str().to_string(),
                 pane_id: pane_id.canonical(),
                 text: payload.as_str().to_string(),
                 press_enter: mode.press_enter(),
+                capture_after: *capture_after,
                 source,
                 expires_at_epoch_ms: self.expires_at_epoch_ms,
                 timeout_secs: None,
@@ -1435,51 +1628,105 @@ pub enum DecisionOutcome {
     Expired,
 }
 
+/// How an approved request was authorized inside the Zellij approval gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalModeUsed {
+    Manual,
+    Auto,
+    Session,
+}
+
 /// Wire decision returned from the Zellij plugin to the waiting MCP server
 /// via `cli_pipe_output`.
+///
+/// Tagged enum eliminating illegal combinations (such as an approved decision
+/// carrying a rejection reason, or a rejected decision carrying an approval mode).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApprovalDecision {
-    pub id: String,
-    pub approved: bool,
-    pub pane_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_approved: Option<bool>,
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approved {
+        id: String,
+        pane_id: String,
+        mode: ApprovalModeUsed,
+    },
+    Rejected {
+        id: String,
+        pane_id: String,
+        reason: String,
+    },
+    Expired {
+        id: String,
+        pane_id: String,
+        reason: String,
+    },
 }
 
 impl ApprovalDecision {
-    pub fn from_outcome(id: impl Into<String>, pane_id: impl Into<String>, outcome: &DecisionOutcome) -> Self {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Approved { id, .. } | Self::Rejected { id, .. } | Self::Expired { id, .. } => id,
+        }
+    }
+
+    pub fn pane_id(&self) -> &str {
+        match self {
+            Self::Approved { pane_id, .. }
+            | Self::Rejected { pane_id, .. }
+            | Self::Expired { pane_id, .. } => pane_id,
+        }
+    }
+
+    pub const fn is_approved(&self) -> bool {
+        matches!(self, Self::Approved { .. })
+    }
+
+    pub const fn approval_mode(&self) -> Option<ApprovalModeUsed> {
+        match self {
+            Self::Approved { mode, .. } => Some(*mode),
+            Self::Rejected { .. } | Self::Expired { .. } => None,
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Approved { .. } => None,
+            Self::Rejected { reason, .. } | Self::Expired { reason, .. } => Some(reason.as_str()),
+        }
+    }
+
+    pub fn from_outcome(
+        id: impl Into<String>,
+        pane_id: impl Into<String>,
+        outcome: &DecisionOutcome,
+    ) -> Self {
         let id = id.into();
         let pane_id = pane_id.into();
         match outcome {
-            DecisionOutcome::ApprovedManual => Self {
+            DecisionOutcome::ApprovedManual => Self::Approved {
                 id,
-                approved: true,
                 pane_id,
-                reason: None,
-                auto_approved: None,
+                mode: ApprovalModeUsed::Manual,
             },
-            DecisionOutcome::ApprovedAuto | DecisionOutcome::ApprovedSession => Self {
+            DecisionOutcome::ApprovedAuto => Self::Approved {
                 id,
-                approved: true,
                 pane_id,
-                reason: None,
-                auto_approved: Some(true),
+                mode: ApprovalModeUsed::Auto,
             },
-            DecisionOutcome::Rejected { reason } => Self {
+            DecisionOutcome::ApprovedSession => Self::Approved {
                 id,
-                approved: false,
                 pane_id,
-                reason: Some(reason.clone()),
-                auto_approved: None,
+                mode: ApprovalModeUsed::Session,
             },
-            DecisionOutcome::Expired => Self {
+            DecisionOutcome::Rejected { reason } => Self::Rejected {
                 id,
-                approved: false,
                 pane_id,
-                reason: Some("Request expired before approval.".to_string()),
-                auto_approved: None,
+                reason: reason.clone(),
+            },
+            DecisionOutcome::Expired => Self::Expired {
+                id,
+                pane_id,
+                reason: "Request expired before approval.".to_string(),
             },
         }
     }
@@ -1693,6 +1940,7 @@ mod tests {
                 TerminalPaneId::new(pane),
                 BoundedPayload::new(text.to_string()).unwrap(),
                 SendMode::Command,
+                PostActionCapture::default_after_delay(),
                 Some(SanitizedText::from_untrusted("mcp")),
                 expires_at,
             ),
@@ -1953,6 +2201,17 @@ mod tests {
         assert_eq!(preview_line("\nrm -rf /").as_str(), "\\nrm -rf /");
         assert_eq!(preview_line("   \nrm -rf /").as_str(), "   \\nrm -rf /");
         assert_eq!(preview_line("").as_str(), "");
+
+        // from_untrusted_bounded boundaries (0, 3, exact fit, overflow, ANSI/bidi)
+        assert_eq!(SanitizedText::from_untrusted_bounded("abcdef", 0).as_str(), "");
+        assert_eq!(SanitizedText::from_untrusted_bounded("abcdef", 3).as_str(), "abc");
+        assert_eq!(SanitizedText::from_untrusted_bounded("abcdef", 6).as_str(), "abcdef");
+        assert_eq!(SanitizedText::from_untrusted_bounded("abcdefg", 6).as_str(), "abc...");
+        let bounded_nasty =
+            SanitizedText::from_untrusted_bounded(&format!("a\x1b[31m\u{202E}{}", "x".repeat(500)), 16);
+        assert!(bounded_nasty.as_str().chars().count() <= 16);
+        assert!(bounded_nasty.as_str().ends_with("..."));
+        assert!(!bounded_nasty.as_str().chars().any(is_control_or_dangerous_format));
     }
 
     #[test]
@@ -1995,12 +2254,13 @@ mod tests {
 
     #[test]
     fn wire_request_validation_and_ttl_mcdc() {
-        // Explicit expires_at_epoch_ms
+        // Explicit expires_at_epoch_ms and capture_after
         let wire = WireApprovalRequest::Write(WireWriteRequest {
             id: "req-1".into(),
             pane_id: "terminal_1".into(),
             text: "ls -la".into(),
             press_enter: true,
+            capture_after: PostActionCapture::default_after_delay(),
             source: Some("  mcp  ".into()),
             expires_at_epoch_ms: Some(5_000),
             timeout_secs: Some(999.0),
@@ -2021,10 +2281,12 @@ mod tests {
                 pane_id,
                 payload,
                 mode,
+                capture_after,
             } => {
                 assert_eq!(*pane_id, TerminalPaneId::new(1));
                 assert_eq!(payload.as_str(), "ls -la");
                 assert_eq!(*mode, SendMode::Command);
+                assert_eq!(*capture_after, PostActionCapture::default_after_delay());
             }
             RequestKind::Read(_) => panic!("expected Write kind"),
         }
@@ -2033,18 +2295,43 @@ mod tests {
         assert!(!v.is_expired(4_999));
         assert!(v.is_expired(5_000));
 
-        // Round-trip back to wire (backward-compatible JSON without "kind")
+        // Round-trip back to wire (backward-compatible JSON without "kind", includes capture_after)
         let round = v.to_wire();
         let round_json = serde_json::to_string(&round).unwrap();
         assert!(!round_json.contains("\"kind\""));
+        assert!(round_json.contains("\"capture_after\""));
+        assert!(round_json.contains("\"delay_ms\":250"));
         let decoded: WireApprovalRequest = serde_json::from_str(&round_json).unwrap();
         assert_eq!(decoded, round);
-        // Explicit "kind": "write" also deserializes as Write
+        // Explicit "kind": "write" omitting capture_after defaults to Disabled
         let explicit_write: WireApprovalRequest = serde_json::from_str(
             r#"{"kind":"write","id":"req-w","pane_id":"terminal_2","text":"pwd","press_enter":false}"#,
         )
         .unwrap();
         assert_eq!(explicit_write.category(), RequestCategory::Write);
+        let explicit_v = ValidatedApprovalRequest::from_wire(explicit_write, None).unwrap();
+        match explicit_v.kind() {
+            RequestKind::Write { capture_after, .. } => {
+                assert_eq!(*capture_after, PostActionCapture::Disabled);
+            }
+            RequestKind::Read(_) => panic!("expected Write"),
+        }
+        // Disabled capture_after is omitted when serialized to wire
+        let disabled_json = serde_json::to_string(&explicit_v.to_wire()).unwrap();
+        assert!(!disabled_json.contains("capture_after"));
+        // Invalid capture_after in JSON (delay_ms: 0, 5001, or explicit null) fails deserialization at boundary
+        assert!(serde_json::from_str::<WireApprovalRequest>(
+            r#"{"id":"r1","pane_id":"terminal_1","text":"ls","capture_after":{"mode":"after_delay","delay_ms":0}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<WireApprovalRequest>(
+            r#"{"id":"r1","pane_id":"terminal_1","text":"ls","capture_after":{"mode":"after_delay","delay_ms":5001}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<WireApprovalRequest>(
+            r#"{"id":"r1","pane_id":"terminal_1","text":"ls","capture_after":null}"#
+        )
+        .is_err());
         // Unknown or non-string "kind" fails deserialization cleanly
         assert!(serde_json::from_str::<WireApprovalRequest>(
             r#"{"kind":"exec","id":"r1","pane_id":"terminal_1","text":"ls"}"#
@@ -2061,6 +2348,7 @@ mod tests {
             pane_id: "2".into(),
             text: "pwd".into(),
             press_enter: false,
+            capture_after: PostActionCapture::Disabled,
             source: Some("   ".into()), // blank source filtered to None
             expires_at_epoch_ms: None,
             timeout_secs: Some(10.0),
@@ -2080,6 +2368,7 @@ mod tests {
             pane_id: "1".into(),
             text: "pwd".into(),
             press_enter: false,
+            capture_after: PostActionCapture::Disabled,
             source: None,
             expires_at_epoch_ms: None,
             timeout_secs: Some(-1.0),
@@ -2095,6 +2384,7 @@ mod tests {
             pane_id: "1".into(),
             text: "pwd".into(),
             press_enter: false,
+            capture_after: PostActionCapture::Disabled,
             source: None,
             expires_at_epoch_ms: None,
             timeout_secs: None,
@@ -2108,6 +2398,7 @@ mod tests {
             pane_id: "plugin_1".into(),
             text: "ls".into(),
             press_enter: true,
+            capture_after: PostActionCapture::Disabled,
             source: None,
             expires_at_epoch_ms: None,
             timeout_secs: None,
@@ -2123,6 +2414,7 @@ mod tests {
             pane_id: "terminal_1".into(),
             text: "ls".into(),
             press_enter: true,
+            capture_after: PostActionCapture::Disabled,
             source: None,
             expires_at_epoch_ms: None,
             timeout_secs: None,
@@ -2138,6 +2430,7 @@ mod tests {
             pane_id: "terminal_1".into(),
             text: "".into(),
             press_enter: true,
+            capture_after: PostActionCapture::Disabled,
             source: None,
             expires_at_epoch_ms: None,
             timeout_secs: None,
@@ -2153,6 +2446,7 @@ mod tests {
             pane_id: "terminal_1".into(),
             text: "a".repeat(DEFAULT_MAX_PAYLOAD_BYTES + 1),
             press_enter: true,
+            capture_after: PostActionCapture::Disabled,
             source: None,
             expires_at_epoch_ms: None,
             timeout_secs: None,
@@ -2343,22 +2637,185 @@ mod tests {
     }
 
     #[test]
-    fn decision_json_backward_compatible_and_all_outcomes() {
+    fn post_action_capture_and_delay_boundaries_mcdc() {
+        // CaptureDelayMs::new MC/D: ms == 0 || ms > MAX_POST_ACTION_DELAY_MS
+        assert!(matches!(
+            CaptureDelayMs::new(0),
+            Err(ProtocolError::InvalidCaptureDelay(s)) if s == "0"
+        ));
+        assert!(matches!(
+            CaptureDelayMs::new(MAX_POST_ACTION_DELAY_MS + 1),
+            Err(ProtocolError::InvalidCaptureDelay(s)) if s == "5001"
+        ));
+        let d1 = CaptureDelayMs::new(1).unwrap();
+        assert_eq!(d1.get(), 1);
+        assert_eq!(d1.as_duration(), Duration::from_millis(1));
+        assert_eq!(d1.to_string(), "1ms");
+
+        let d_def = CaptureDelayMs::DEFAULT;
+        assert_eq!(d_def.get(), DEFAULT_POST_ACTION_DELAY_MS);
+        assert_eq!(d_def.as_duration(), Duration::from_millis(250));
+
+        let d_max = CaptureDelayMs::new(MAX_POST_ACTION_DELAY_MS).unwrap();
+        assert_eq!(d_max.get(), 5_000);
+        assert_eq!(d_max.as_duration(), Duration::from_secs(5));
+
+        // Serde boundary enforcement for CaptureDelayMs
+        assert_eq!(serde_json::to_string(&d_def).unwrap(), "250");
+        assert_eq!(serde_json::from_str::<CaptureDelayMs>("1").unwrap(), d1);
+        assert_eq!(serde_json::from_str::<CaptureDelayMs>("5000").unwrap(), d_max);
+        assert!(serde_json::from_str::<CaptureDelayMs>("0").is_err());
+        assert!(serde_json::from_str::<CaptureDelayMs>("5001").is_err());
+        assert!(serde_json::from_str::<CaptureDelayMs>("-1").is_err());
+        assert!(serde_json::from_str::<CaptureDelayMs>("100.0").is_err());
+        assert!(serde_json::from_str::<CaptureDelayMs>("\"250\"").is_err());
+        assert!(serde_json::from_str::<CaptureDelayMs>(&u64::MAX.to_string()).is_err());
+
+        // PostActionCapture::parse_delay_ms boundaries: 0, 1, 250, 5000, 5001
+        assert_eq!(PostActionCapture::default(), PostActionCapture::Disabled);
+        assert!(PostActionCapture::Disabled.is_disabled());
+        assert_eq!(PostActionCapture::Disabled.delay_ms(), None);
+
+        assert_eq!(
+            PostActionCapture::parse_delay_ms(0),
+            Ok(PostActionCapture::Disabled)
+        );
+        assert_eq!(
+            PostActionCapture::parse_delay_ms(1),
+            Ok(PostActionCapture::AfterDelay { delay_ms: d1 })
+        );
+        assert_eq!(
+            PostActionCapture::parse_delay_ms(250),
+            Ok(PostActionCapture::default_after_delay())
+        );
+        assert!(!PostActionCapture::default_after_delay().is_disabled());
+        assert_eq!(PostActionCapture::default_after_delay().delay_ms(), Some(d_def));
+        assert_eq!(
+            PostActionCapture::parse_delay_ms(5_000),
+            Ok(PostActionCapture::AfterDelay { delay_ms: d_max })
+        );
+        assert!(matches!(
+            PostActionCapture::parse_delay_ms(5_001),
+            Err(ProtocolError::InvalidCaptureDelay(_))
+        ));
+
+        // PostActionCapture::parse_env: None/blank -> default 250ms; valid numbers -> parsed; invalid -> Err
+        assert_eq!(
+            PostActionCapture::parse_env(None),
+            Ok(PostActionCapture::default_after_delay())
+        );
+        assert_eq!(
+            PostActionCapture::parse_env(Some("")),
+            Ok(PostActionCapture::default_after_delay())
+        );
+        assert_eq!(
+            PostActionCapture::parse_env(Some("   ")),
+            Ok(PostActionCapture::default_after_delay())
+        );
+        assert_eq!(
+            PostActionCapture::parse_env(Some("0")),
+            Ok(PostActionCapture::Disabled)
+        );
+        assert_eq!(
+            PostActionCapture::parse_env(Some(" 1 ")),
+            Ok(PostActionCapture::AfterDelay { delay_ms: d1 })
+        );
+        assert_eq!(
+            PostActionCapture::parse_env(Some("250")),
+            Ok(PostActionCapture::default_after_delay())
+        );
+        assert_eq!(
+            PostActionCapture::parse_env(Some("5000")),
+            Ok(PostActionCapture::AfterDelay { delay_ms: d_max })
+        );
+
+        // parse_str MC/D: empty, non-ASCII digit (negative, plus, decimal, alpha, Unicode digit), u64 overflow, > 5000
+        for bad in [
+            "",
+            "   ",
+            "-1",
+            "+100",
+            "250.5",
+            "abc",
+            "٢٥٠",
+            "5001",
+            "99999999999999999999999999",
+        ] {
+            let err = PostActionCapture::parse_str(bad).unwrap_err();
+            assert!(
+                matches!(err, ProtocolError::InvalidCaptureDelay(_)),
+                "expected InvalidCaptureDelay for {bad:?}, got {err:?}"
+            );
+            if !bad.trim().is_empty() {
+                assert!(PostActionCapture::parse_env(Some(bad)).is_err());
+            }
+        }
+
+        // Tagged JSON round-trip and invalid-shape rejection
+        let dis_json = serde_json::to_string(&PostActionCapture::Disabled).unwrap();
+        assert_eq!(dis_json, r#"{"mode":"disabled"}"#);
+        assert_eq!(
+            serde_json::from_str::<PostActionCapture>(&dis_json).unwrap(),
+            PostActionCapture::Disabled
+        );
+
+        let after_json = serde_json::to_string(&PostActionCapture::default_after_delay()).unwrap();
+        assert_eq!(after_json, r#"{"mode":"after_delay","delay_ms":250}"#);
+        assert_eq!(
+            serde_json::from_str::<PostActionCapture>(&after_json).unwrap(),
+            PostActionCapture::default_after_delay()
+        );
+
+        assert!(serde_json::from_str::<PostActionCapture>(
+            r#"{"mode":"after_delay","delay_ms":0}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<PostActionCapture>(
+            r#"{"mode":"after_delay","delay_ms":5001}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<PostActionCapture>(r#"{"mode":"after_delay"}"#).is_err());
+        assert!(serde_json::from_str::<PostActionCapture>(r#"{"mode":"unknown"}"#).is_err());
+    }
+
+    #[test]
+    fn decision_json_tagged_variants_roundtrip_and_invalid_shapes() {
         let manual = ApprovalDecision::from_outcome("req-1", "terminal_1", &DecisionOutcome::ApprovedManual);
+        assert_eq!(manual.id(), "req-1");
+        assert_eq!(manual.pane_id(), "terminal_1");
+        assert!(manual.is_approved());
+        assert_eq!(manual.approval_mode(), Some(ApprovalModeUsed::Manual));
+        assert_eq!(manual.reason(), None);
         let manual_json = serde_json::to_string(&manual).unwrap();
-        assert!(!manual_json.contains("auto_approved"));
-        assert!(!manual_json.contains("reason"));
+        assert_eq!(
+            manual_json,
+            r#"{"status":"approved","id":"req-1","pane_id":"terminal_1","mode":"manual"}"#
+        );
+        assert_eq!(serde_json::from_str::<ApprovalDecision>(&manual_json).unwrap(), manual);
 
         let auto = ApprovalDecision::from_outcome("req-2", "terminal_1", &DecisionOutcome::ApprovedAuto);
+        assert_eq!(auto.id(), "req-2");
+        assert_eq!(auto.pane_id(), "terminal_1");
+        assert!(auto.is_approved());
+        assert_eq!(auto.approval_mode(), Some(ApprovalModeUsed::Auto));
+        assert_eq!(auto.reason(), None);
         let auto_json = serde_json::to_string(&auto).unwrap();
-        assert!(auto_json.contains("\"auto_approved\":true"));
+        assert_eq!(
+            auto_json,
+            r#"{"status":"approved","id":"req-2","pane_id":"terminal_1","mode":"auto"}"#
+        );
+        assert_eq!(serde_json::from_str::<ApprovalDecision>(&auto_json).unwrap(), auto);
 
         let sess = ApprovalDecision::from_outcome("req-2b", "terminal_1", &DecisionOutcome::ApprovedSession);
+        assert!(sess.is_approved());
+        assert_eq!(sess.approval_mode(), Some(ApprovalModeUsed::Session));
+        assert_eq!(sess.reason(), None);
         let sess_json = serde_json::to_string(&sess).unwrap();
-        assert!(sess.approved);
-        assert_eq!(sess.auto_approved, Some(true));
-        assert!(sess_json.contains("\"auto_approved\":true"));
-        assert!(!sess_json.contains("reason"));
+        assert_eq!(
+            sess_json,
+            r#"{"status":"approved","id":"req-2b","pane_id":"terminal_1","mode":"session"}"#
+        );
+        assert_eq!(serde_json::from_str::<ApprovalDecision>(&sess_json).unwrap(), sess);
 
         let rej = ApprovalDecision::from_outcome(
             "req-3",
@@ -2367,18 +2824,42 @@ mod tests {
                 reason: "nope".into(),
             },
         );
-        assert!(!rej.approved);
-        assert_eq!(rej.reason.as_deref(), Some("nope"));
+        assert_eq!(rej.id(), "req-3");
+        assert_eq!(rej.pane_id(), "terminal_1");
+        assert!(!rej.is_approved());
+        assert_eq!(rej.approval_mode(), None);
+        assert_eq!(rej.reason(), Some("nope"));
+        let rej_json = serde_json::to_string(&rej).unwrap();
+        assert_eq!(
+            rej_json,
+            r#"{"status":"rejected","id":"req-3","pane_id":"terminal_1","reason":"nope"}"#
+        );
+        assert_eq!(serde_json::from_str::<ApprovalDecision>(&rej_json).unwrap(), rej);
 
         let exp = ApprovalDecision::from_outcome("req-4", "terminal_1", &DecisionOutcome::Expired);
-        assert!(!exp.approved);
-        assert!(exp.reason.as_deref().unwrap().contains("expired"));
+        assert_eq!(exp.id(), "req-4");
+        assert_eq!(exp.pane_id(), "terminal_1");
+        assert!(!exp.is_approved());
+        assert_eq!(exp.approval_mode(), None);
+        assert!(exp.reason().unwrap().contains("expired"));
+        let exp_json = serde_json::to_string(&exp).unwrap();
+        assert!(exp_json.contains(r#""status":"expired""#));
+        assert_eq!(serde_json::from_str::<ApprovalDecision>(&exp_json).unwrap(), exp);
 
-        // Deserializing legacy JSON without auto_approved still works
-        let parsed: ApprovalDecision =
-            serde_json::from_str(r#"{"id":"req-3","approved":false,"pane_id":"terminal_2","reason":"no"}"#)
-                .unwrap();
-        assert_eq!(parsed.auto_approved, None);
+        // Invalid / legacy shapes are cleanly rejected
+        for invalid in [
+            r#"{"id":"req-1","approved":true,"pane_id":"terminal_1"}"#,
+            r#"{"status":"approved","id":"req-1","pane_id":"terminal_1"}"#,
+            r#"{"status":"approved","id":"req-1","pane_id":"terminal_1","mode":"bogus"}"#,
+            r#"{"status":"rejected","id":"req-1","pane_id":"terminal_1"}"#,
+            r#"{"status":"expired","id":"req-1","pane_id":"terminal_1"}"#,
+            r#"{"status":"unknown","id":"req-1","pane_id":"terminal_1"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ApprovalDecision>(invalid).is_err(),
+                "expected invalid ApprovalDecision to fail: {invalid}"
+            );
+        }
     }
 
     #[test]
@@ -2501,6 +2982,7 @@ mod tests {
             ProtocolError::QueueFull { limit: 64 },
             ProtocolError::InvalidReadApprovalMode("bogus".into()),
             ProtocolError::InvalidReadAction("bogus".into()),
+            ProtocolError::InvalidCaptureDelay("9999".into()),
         ];
         for e in errs {
             assert!(!e.to_string().is_empty());

@@ -1,6 +1,6 @@
 [package]
 name = "zellij-yamcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Zellij-YAMCP: Human-in-the-loop Zellij approval-gate WASM plugin and native MCP server for AI agents"
 license = "MIT"

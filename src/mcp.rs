@@ -7,12 +7,14 @@ use crate::audit::{
     format_utc_rfc3339, AuditEntry, AuditEvent, AuditOutcome, AuditSink, NoopAuditSink,
 };
 pub use crate::protocol::{
-    AnsiMode, ReadApprovalMode, ReadPaneOptions, ReadScope, READ_APPROVAL_MODE_ENV,
+    AnsiMode, ApprovalModeUsed, CaptureDelayMs, PostActionCapture, ReadApprovalMode,
+    ReadPaneOptions, ReadScope, DEFAULT_POST_ACTION_DELAY_MS, MAX_POST_ACTION_DELAY_MS,
+    POST_ACTION_DELAY_ENV, READ_APPROVAL_MODE_ENV,
 };
 use crate::protocol::{
     parse_bool_flag, AnyPaneId, ApprovalDecision, BoundedPayload, CliArgValue, PipeName,
     PositiveTimeoutSecs, ProtocolError, ReadAction, RequestId, SanitizedText, SendMode,
-    SessionName, TerminalPaneId, ValidatedApprovalRequest,
+    SessionName, TerminalPaneId, ValidatedApprovalRequest, MAX_ERROR_SNIPPET_CHARS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -21,7 +23,7 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 pub const SERVER_NAME: &str = "zellij-yamcp-mcp";
-pub const SERVER_VERSION: &str = "0.1.0";
+pub const SERVER_VERSION: &str = "0.2.0";
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const PROTOCOL_VERSION_LEGACY: &str = "2024-11-05";
 pub const ALLOW_WITHOUT_ELICITATION_ENV: &str = "ZELLIJ_ALLOW_WITHOUT_ELICITATION";
@@ -56,6 +58,53 @@ pub enum RunnerError {
 /// Thin I/O boundary for invoking `zellij` CLI commands.
 pub trait ZellijRunner {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, RunnerError>;
+}
+
+/// Thin sleep boundary used between write approval and post-action screen capture.
+pub trait Sleeper {
+    fn sleep(&self, duration: Duration);
+}
+
+/// Production sleeper delegating to [`std::thread::sleep`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdSleeper;
+
+impl Sleeper for StdSleeper {
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Deterministic no-op sleeper for instant unit tests.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSleeper;
+
+impl Sleeper for NoopSleeper {
+    fn sleep(&self, _duration: Duration) {}
+}
+
+/// Outcome of the automatic post-action visible-screen capture following an
+/// approved `send_command` or `send_text` tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PostActionObservation {
+    Ok {
+        pane_id: String,
+        output: String,
+        byte_len: usize,
+    },
+    Error {
+        pane_id: String,
+        message: String,
+    },
+    Skipped,
+}
+
+/// Combined MCP tool response envelope returned by `send_command` and `send_text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionResponse {
+    pub decision: ApprovalDecision,
+    pub observation: PostActionObservation,
 }
 
 /// Structured Zellij session summary returned by `list_sessions`.
@@ -305,6 +354,7 @@ pub struct McpConfig {
     action_timeout: PositiveTimeoutSecs,
     read_approval_mode: ReadApprovalMode,
     allow_without_elicitation: bool,
+    post_action_capture: PostActionCapture,
 }
 
 impl McpConfig {
@@ -327,6 +377,7 @@ impl McpConfig {
             action_timeout,
             read_approval_mode: ReadApprovalMode::Zellij,
             allow_without_elicitation: false,
+            post_action_capture: PostActionCapture::default_after_delay(),
         }
     }
 
@@ -337,6 +388,11 @@ impl McpConfig {
 
     pub fn with_allow_without_elicitation(mut self, allow: bool) -> Self {
         self.allow_without_elicitation = allow;
+        self
+    }
+
+    pub fn with_post_action_capture(mut self, capture: PostActionCapture) -> Self {
+        self.post_action_capture = capture;
         self
     }
 
@@ -378,6 +434,8 @@ impl McpConfig {
             ReadApprovalMode::parse_env(lookup(READ_APPROVAL_MODE_ENV).as_deref())?;
         let allow_without_elicitation =
             parse_bool_flag(lookup(ALLOW_WITHOUT_ELICITATION_ENV).as_deref());
+        let post_action_capture =
+            PostActionCapture::parse_env(lookup(POST_ACTION_DELAY_ENV).as_deref())?;
 
         Ok(Self {
             zellij_bin,
@@ -389,6 +447,7 @@ impl McpConfig {
             action_timeout,
             read_approval_mode,
             allow_without_elicitation,
+            post_action_capture,
         })
     }
 
@@ -427,6 +486,10 @@ impl McpConfig {
     pub fn allow_without_elicitation(&self) -> bool {
         self.allow_without_elicitation
     }
+
+    pub const fn post_action_capture(&self) -> PostActionCapture {
+        self.post_action_capture
+    }
 }
 
 /// JSON schema descriptors and MCP annotations for all exposed tools.
@@ -434,6 +497,12 @@ pub fn tool_definitions() -> Value {
     let session_schema = json!({
         "type": "string",
         "description": "Optional Zellij session name (overrides ZELLIJ_SESSION; use list_sessions to discover available sessions)."
+    });
+    let wait_ms_schema = json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": MAX_POST_ACTION_DELAY_MS,
+        "description": "Optional milliseconds to wait after approval before capturing the target pane's visible plain-text screen (0..=5000; 0 disables post-action capture; overrides ZELLIJ_ACTION_READ_DELAY_MS)."
     });
     json!([
         {
@@ -499,7 +568,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "send_command",
-            "description": "Queue a shell command for human approval in the Zellij AI Approval Gate plugin pane. On approval, writes the command and appends Enter.",
+            "description": "Queue a shell command for human approval in the Zellij AI Approval Gate plugin pane. On approval, writes the command, appends Enter, waits briefly (default 250ms; configurable via wait_ms or ZELLIJ_ACTION_READ_DELAY_MS), and returns both the approval decision and the target pane's visible plain-text screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -511,7 +580,8 @@ pub fn tool_definitions() -> Value {
                     "command": {
                         "type": "string",
                         "description": "Command text to send if approved (Enter will be appended)."
-                    }
+                    },
+                    "wait_ms": wait_ms_schema
                 },
                 "required": ["pane_id", "command"],
                 "additionalProperties": false
@@ -524,7 +594,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "send_text",
-            "description": "Queue raw text for human approval in the Zellij AI Approval Gate plugin pane. On approval, writes the text without appending Enter.",
+            "description": "Queue raw text for human approval in the Zellij AI Approval Gate plugin pane. On approval, writes the text without appending Enter, waits briefly (default 250ms; configurable via wait_ms or ZELLIJ_ACTION_READ_DELAY_MS), and returns both the approval decision and the target pane's visible plain-text screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -536,7 +606,8 @@ pub fn tool_definitions() -> Value {
                     "text": {
                         "type": "string",
                         "description": "Raw text to send if approved (no Enter appended)."
-                    }
+                    },
+                    "wait_ms": wait_ms_schema
                 },
                 "required": ["pane_id", "text"],
                 "additionalProperties": false
@@ -675,7 +746,7 @@ struct ReadPaneAudit<'a> {
 enum PipeApprovalOutcome {
     Approved {
         decision: ApprovalDecision,
-        auto_approved: bool,
+        mode: ApprovalModeUsed,
     },
     Rejected {
         decision: ApprovalDecision,
@@ -706,17 +777,18 @@ struct SendAudit<'a> {
 }
 
 /// Core MCP JSON-RPC 2.0 server logic.
-pub struct ZellijMcpServer<R, C, I, A = NoopAuditSink> {
+pub struct ZellijMcpServer<R, C, I, A = NoopAuditSink, S = StdSleeper> {
     config: McpConfig,
     runner: R,
     clock_ms: C,
     id_factory: I,
     audit: A,
+    sleeper: S,
     client_supports_elicitation: Cell<bool>,
     next_elicitation_id: Cell<u64>,
 }
 
-impl<R, C, I> ZellijMcpServer<R, C, I, NoopAuditSink>
+impl<R, C, I> ZellijMcpServer<R, C, I, NoopAuditSink, StdSleeper>
 where
     R: ZellijRunner,
     C: Fn() -> u64,
@@ -727,7 +799,7 @@ where
     }
 }
 
-impl<R, C, I, A> ZellijMcpServer<R, C, I, A>
+impl<R, C, I, A> ZellijMcpServer<R, C, I, A, StdSleeper>
 where
     R: ZellijRunner,
     C: Fn() -> u64,
@@ -747,8 +819,33 @@ where
             clock_ms,
             id_factory,
             audit,
+            sleeper: StdSleeper,
             client_supports_elicitation: Cell::new(false),
             next_elicitation_id: Cell::new(1),
+        }
+    }
+}
+
+impl<R, C, I, A, S> ZellijMcpServer<R, C, I, A, S>
+where
+    R: ZellijRunner,
+    C: Fn() -> u64,
+    I: Fn() -> RequestId,
+    A: AuditSink,
+    S: Sleeper,
+{
+    /// Replace the sleep implementation (e.g. inject [`NoopSleeper`] or a
+    /// recording sleeper in tests).
+    pub fn with_sleeper<S2: Sleeper>(self, sleeper: S2) -> ZellijMcpServer<R, C, I, A, S2> {
+        ZellijMcpServer {
+            config: self.config,
+            runner: self.runner,
+            clock_ms: self.clock_ms,
+            id_factory: self.id_factory,
+            audit: self.audit,
+            sleeper,
+            client_supports_elicitation: self.client_supports_elicitation,
+            next_elicitation_id: self.next_elicitation_id,
         }
     }
 
@@ -824,12 +921,10 @@ where
                     "Timed out after {:.0}s waiting for user approval in Zellij.",
                     self.config.approval_timeout.as_secs_f64()
                 );
-                let decision = ApprovalDecision {
+                let decision = ApprovalDecision::Expired {
                     id: request.id().as_str().to_string(),
-                    approved: false,
                     pane_id: request.decision_pane_id(),
-                    reason: Some(reason.clone()),
-                    auto_approved: None,
+                    reason: reason.clone(),
                 };
                 return PipeApprovalOutcome::TimedOut { decision, reason };
             }
@@ -858,24 +953,26 @@ where
 
         match serde_json::from_str::<ApprovalDecision>(last_line) {
             Ok(decision) => {
-                if decision.id != request.id().as_str() {
+                if decision.id() != request.id().as_str() {
                     return PipeApprovalOutcome::Error(format!(
                         "Mismatched decision id from approval plugin: expected '{}', got '{}'.",
                         request.id().as_str(),
-                        SanitizedText::from_untrusted(&decision.id)
+                        SanitizedText::from_untrusted(decision.id())
                     ));
                 }
-                if decision.approved {
-                    PipeApprovalOutcome::Approved {
-                        auto_approved: decision.auto_approved == Some(true),
+                match &decision {
+                    ApprovalDecision::Approved { mode, .. } => PipeApprovalOutcome::Approved {
+                        mode: *mode,
                         decision,
+                    },
+                    ApprovalDecision::Rejected { reason, .. } => {
+                        let reason = reason.clone();
+                        PipeApprovalOutcome::Rejected { decision, reason }
                     }
-                } else {
-                    let reason = decision
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| "Rejected by user in Zellij approval UI.".to_string());
-                    PipeApprovalOutcome::Rejected { decision, reason }
+                    ApprovalDecision::Expired { reason, .. } => {
+                        let reason = reason.clone();
+                        PipeApprovalOutcome::TimedOut { decision, reason }
+                    }
                 }
             }
             Err(err) => PipeApprovalOutcome::Error(format!(
@@ -1233,7 +1330,11 @@ where
                 self.record_read_pane(ReadPaneAudit {
                     session: session.as_ref(),
                     meta: ReadAuditMeta::default(),
-                    pane_id: Some(SanitizedText::from_untrusted(raw_pane).as_str().to_string()),
+                    pane_id: Some(
+                        SanitizedText::from_untrusted_bounded(raw_pane, MAX_ERROR_SNIPPET_CHARS)
+                            .as_str()
+                            .to_string(),
+                    ),
                     scope: None,
                     ansi: None,
                     outcome: AuditOutcome::Error,
@@ -1532,6 +1633,125 @@ where
         });
     }
 
+    fn resolve_post_action_capture(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<PostActionCapture, String> {
+        match arguments.get("wait_ms") {
+            None | Some(Value::Null) => Ok(self.config.post_action_capture),
+            Some(Value::Number(num)) => match num.as_u64() {
+                Some(ms) => PostActionCapture::parse_delay_ms(ms).map_err(|e| e.to_string()),
+                None => Err(ProtocolError::InvalidCaptureDelay(num.to_string()).to_string()),
+            },
+            Some(_) => Err(format!(
+                "Invalid integer parameter 'wait_ms'. Expected an integer in 0..={MAX_POST_ACTION_DELAY_MS} (0 disables post-action screen capture)."
+            )),
+        }
+    }
+
+    fn capture_post_action_screen(
+        &self,
+        session: Option<&SessionName>,
+        pane_id: TerminalPaneId,
+        delay_ms: CaptureDelayMs,
+        request_id: &str,
+    ) -> PostActionObservation {
+        self.sleeper.sleep(delay_ms.as_duration());
+
+        let canonical = pane_id.canonical();
+        let mut args = Self::base_args_for(session);
+        args.extend([
+            "action".to_string(),
+            "dump-screen".to_string(),
+            "--pane-id".to_string(),
+            canonical.clone(),
+        ]);
+
+        let spec = CommandSpec {
+            program: self.config.zellij_bin.as_str().to_string(),
+            args,
+            stdin: None,
+            timeout: self.config.action_timeout.as_duration(),
+        };
+
+        let meta = ReadAuditMeta {
+            pipe_name: Some(self.config.pipe_name.as_str().to_string()),
+            request_id: Some(request_id.to_string()),
+        };
+
+        match self.runner.run(&spec) {
+            Err(RunnerError::TimedOut) => {
+                let message = "Timed out executing zellij dump-screen.".to_string();
+                self.record_read_pane(ReadPaneAudit {
+                    session,
+                    meta,
+                    pane_id: Some(canonical.clone()),
+                    scope: Some(ReadScope::VisibleScreen),
+                    ansi: Some(AnsiMode::Plain),
+                    outcome: AuditOutcome::TimedOut,
+                    reason: Some(message.clone()),
+                    byte_len: None,
+                });
+                PostActionObservation::Error {
+                    pane_id: canonical,
+                    message,
+                }
+            }
+            Err(RunnerError::Io(e)) => {
+                let message = format!("Failed to execute zellij dump-screen: {e}");
+                self.record_read_pane(ReadPaneAudit {
+                    session,
+                    meta,
+                    pane_id: Some(canonical.clone()),
+                    scope: Some(ReadScope::VisibleScreen),
+                    ansi: Some(AnsiMode::Plain),
+                    outcome: AuditOutcome::Error,
+                    reason: Some(message.clone()),
+                    byte_len: None,
+                });
+                PostActionObservation::Error {
+                    pane_id: canonical,
+                    message,
+                }
+            }
+            Ok(out) if out.exit_code != Some(0) => {
+                let message = format_zellij_failure("zellij action dump-screen", &out, session);
+                self.record_read_pane(ReadPaneAudit {
+                    session,
+                    meta,
+                    pane_id: Some(canonical.clone()),
+                    scope: Some(ReadScope::VisibleScreen),
+                    ansi: Some(AnsiMode::Plain),
+                    outcome: AuditOutcome::Error,
+                    reason: Some(message.clone()),
+                    byte_len: None,
+                });
+                PostActionObservation::Error {
+                    pane_id: canonical,
+                    message,
+                }
+            }
+            Ok(out) => {
+                let byte_len = out.stdout.len();
+                self.record_read_pane(ReadPaneAudit {
+                    session,
+                    meta,
+                    pane_id: Some(canonical.clone()),
+                    scope: Some(ReadScope::VisibleScreen),
+                    ansi: Some(AnsiMode::Plain),
+                    outcome: AuditOutcome::Ok,
+                    reason: None,
+                    byte_len: Some(byte_len),
+                });
+                PostActionObservation::Ok {
+                    pane_id: canonical,
+                    output: out.stdout,
+                    byte_len,
+                }
+            }
+        }
+    }
+
     fn send_with_approval(&self, arguments: &Map<String, Value>, mode: SendMode) -> Value {
         let session = match self.resolve_session(arguments) {
             Ok(s) => s,
@@ -1572,7 +1792,11 @@ where
                 session: session.as_ref(),
                 mode,
                 request_id: None,
-                pane_id: Some(SanitizedText::from_untrusted(raw_pane).as_str().to_string()),
+                pane_id: Some(
+                    SanitizedText::from_untrusted_bounded(raw_pane, MAX_ERROR_SNIPPET_CHARS)
+                        .as_str()
+                        .to_string(),
+                ),
                 payload: None,
                 outcome: AuditOutcome::Error,
                 reason: Some(msg.clone()),
@@ -1591,7 +1815,11 @@ where
                     session: session.as_ref(),
                     mode,
                     request_id: None,
-                    pane_id: Some(SanitizedText::from_untrusted(raw_pane).as_str().to_string()),
+                    pane_id: Some(
+                        SanitizedText::from_untrusted_bounded(raw_pane, MAX_ERROR_SNIPPET_CHARS)
+                            .as_str()
+                            .to_string(),
+                    ),
                     payload: logged_payload,
                     outcome: AuditOutcome::Error,
                     reason: Some(msg.clone()),
@@ -1616,6 +1844,22 @@ where
             }
         };
 
+        let capture_after = match self.resolve_post_action_capture(arguments) {
+            Ok(policy) => policy,
+            Err(msg) => {
+                self.record_send(SendAudit {
+                    session: session.as_ref(),
+                    mode,
+                    request_id: None,
+                    pane_id: Some(pane_id.canonical()),
+                    payload: Some(payload.as_str().to_string()),
+                    outcome: AuditOutcome::Error,
+                    reason: Some(msg.clone()),
+                });
+                return tool_text(msg, true);
+            }
+        };
+
         let req_id = (self.id_factory)();
         let now_ms = (self.clock_ms)();
         let expires_at = now_ms.saturating_add(self.config.approval_timeout.as_millis_u64());
@@ -1624,10 +1868,11 @@ where
         let logged_pane = Some(pane_id.canonical());
 
         let request = ValidatedApprovalRequest::new(
-            req_id,
+            req_id.clone(),
             pane_id,
             payload,
             mode,
+            capture_after,
             Some(SanitizedText::from_untrusted(SERVER_NAME)),
             Some(expires_at),
         );
@@ -1635,12 +1880,25 @@ where
         match self.request_plugin_approval(session.as_ref(), &request) {
             PipeApprovalOutcome::Approved {
                 decision,
-                auto_approved,
+                mode: approved_mode,
             } => {
-                let outcome = if auto_approved {
-                    AuditOutcome::ApprovedAuto
-                } else {
-                    AuditOutcome::ApprovedManual
+                let outcome = match approved_mode {
+                    ApprovalModeUsed::Manual => AuditOutcome::ApprovedManual,
+                    ApprovalModeUsed::Auto => AuditOutcome::ApprovedAuto,
+                    ApprovalModeUsed::Session => {
+                        let msg =
+                            "Unexpected session-grant approval mode for write request.".to_string();
+                        self.record_send(SendAudit {
+                            session: session.as_ref(),
+                            mode,
+                            request_id: logged_req_id,
+                            pane_id: logged_pane,
+                            payload: logged_payload,
+                            outcome: AuditOutcome::Error,
+                            reason: Some(msg.clone()),
+                        });
+                        return tool_text(msg, true);
+                    }
                 };
                 self.record_send(SendAudit {
                     session: session.as_ref(),
@@ -1649,12 +1907,25 @@ where
                     pane_id: logged_pane,
                     payload: logged_payload,
                     outcome,
-                    reason: decision.reason.clone(),
+                    reason: None,
                 });
-                let body = serde_json::to_string(&decision).unwrap_or_default();
+                let observation = match capture_after {
+                    PostActionCapture::Disabled => PostActionObservation::Skipped,
+                    PostActionCapture::AfterDelay { delay_ms } => self.capture_post_action_screen(
+                        session.as_ref(),
+                        pane_id,
+                        delay_ms,
+                        req_id.as_str(),
+                    ),
+                };
+                let envelope = ActionResponse {
+                    decision,
+                    observation,
+                };
+                let body = serde_json::to_string(&envelope).unwrap_or_default();
                 tool_text(body, false)
             }
-            PipeApprovalOutcome::Rejected { decision, .. } => {
+            PipeApprovalOutcome::Rejected { decision, reason } => {
                 self.record_send(SendAudit {
                     session: session.as_ref(),
                     mode,
@@ -1662,9 +1933,13 @@ where
                     pane_id: logged_pane,
                     payload: logged_payload,
                     outcome: AuditOutcome::Rejected,
-                    reason: decision.reason.clone(),
+                    reason: Some(reason),
                 });
-                let body = serde_json::to_string(&decision).unwrap_or_default();
+                let envelope = ActionResponse {
+                    decision,
+                    observation: PostActionObservation::Skipped,
+                };
+                let body = serde_json::to_string(&envelope).unwrap_or_default();
                 tool_text(body, false)
             }
             PipeApprovalOutcome::TimedOut { decision, reason } => {
@@ -1677,7 +1952,11 @@ where
                     outcome: AuditOutcome::TimedOut,
                     reason: Some(reason),
                 });
-                let body = serde_json::to_string(&decision).unwrap_or_default();
+                let envelope = ActionResponse {
+                    decision,
+                    observation: PostActionObservation::Skipped,
+                };
+                let body = serde_json::to_string(&envelope).unwrap_or_default();
                 tool_text(body, true)
             }
             PipeApprovalOutcome::Error(msg) => {
@@ -1970,10 +2249,10 @@ impl<Rd: BufRead, Wr: Write> ElicitationChannel for StdioElicitationChannel<'_, 
 }
 
 /// Serve newline-delimited JSON-RPC 2.0 requests from `reader` and write responses to `writer`.
-pub fn serve_stdio<Rd, Wr, R, C, I, A>(
+pub fn serve_stdio<Rd, Wr, R, C, I, A, S>(
     mut reader: Rd,
     mut writer: Wr,
-    server: &ZellijMcpServer<R, C, I, A>,
+    server: &ZellijMcpServer<R, C, I, A, S>,
 ) -> std::io::Result<()>
 where
     Rd: BufRead,
@@ -1982,14 +2261,15 @@ where
     C: Fn() -> u64,
     I: Fn() -> RequestId,
     A: AuditSink,
+    S: Sleeper,
 {
     serve_stdio_with_limit(&mut reader, &mut writer, server, MAX_RPC_LINE_BYTES)
 }
 
-pub fn serve_stdio_with_limit<Rd, Wr, R, C, I, A>(
+pub fn serve_stdio_with_limit<Rd, Wr, R, C, I, A, S>(
     reader: &mut Rd,
     writer: &mut Wr,
-    server: &ZellijMcpServer<R, C, I, A>,
+    server: &ZellijMcpServer<R, C, I, A, S>,
     max_line_bytes: usize,
 ) -> std::io::Result<()>
 where
@@ -1999,6 +2279,7 @@ where
     C: Fn() -> u64,
     I: Fn() -> RequestId,
     A: AuditSink,
+    S: Sleeper,
 {
     loop {
         let line = match read_bounded_line(reader, max_line_bytes)? {
@@ -2119,16 +2400,47 @@ mod tests {
         .with_read_approval_mode(ReadApprovalMode::Elicitation)
     }
 
+    #[derive(Default)]
+    struct RecordingSleeper {
+        durations: RefCell<Vec<Duration>>,
+    }
+
+    impl RecordingSleeper {
+        fn durations(&self) -> Vec<Duration> {
+            self.durations.borrow().clone()
+        }
+    }
+
+    impl Sleeper for RecordingSleeper {
+        fn sleep(&self, duration: Duration) {
+            self.durations.borrow_mut().push(duration);
+        }
+    }
+
     fn make_server(
         cfg: McpConfig,
         responses: Vec<Result<CommandOutput, RunnerError>>,
-    ) -> ZellijMcpServer<FakeRunner, impl Fn() -> u64, impl Fn() -> RequestId> {
+    ) -> ZellijMcpServer<FakeRunner, impl Fn() -> u64, impl Fn() -> RequestId, NoopAuditSink, NoopSleeper>
+    {
         ZellijMcpServer::new(
             cfg,
             FakeRunner::new(responses),
             || 1_000_000,
             || RequestId::parse("req-abc").unwrap(),
         )
+        .with_sleeper(NoopSleeper)
+    }
+
+    fn approved_json(id: &str, pane_id: &str, mode: &str) -> String {
+        json!({"status": "approved", "id": id, "pane_id": pane_id, "mode": mode}).to_string()
+    }
+
+    fn rejected_json(id: &str, pane_id: &str, reason: &str) -> String {
+        json!({"status": "rejected", "id": id, "pane_id": pane_id, "reason": reason}).to_string()
+    }
+
+    fn expired_json(id: &str, pane_id: &str, reason: &str) -> String {
+        json!({"status": "expired", "id": id, "pane_id": pane_id, "reason": reason}).to_string()
     }
 
     #[test]
@@ -2144,6 +2456,10 @@ mod tests {
         assert_eq!(empty.action_timeout().as_secs_f64(), 15.0);
         assert_eq!(empty.read_approval_mode(), ReadApprovalMode::Zellij);
         assert!(!empty.allow_without_elicitation());
+        assert_eq!(
+            empty.post_action_capture(),
+            PostActionCapture::default_after_delay()
+        );
 
         // All env vars populated
         let mut env = HashMap::new();
@@ -2155,6 +2471,7 @@ mod tests {
         env.insert("ZELLIJ_APPROVAL_TIMEOUT", "30");
         env.insert("ZELLIJ_READ_APPROVAL", " Elicitation ");
         env.insert("ZELLIJ_ALLOW_WITHOUT_ELICITATION", "true");
+        env.insert("ZELLIJ_ACTION_READ_DELAY_MS", "750");
         let full = McpConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_string())).unwrap();
         assert_eq!(full.zellij_bin(), "/usr/bin/zellij");
         assert_eq!(full.session().unwrap().as_str(), "demo-1");
@@ -2167,6 +2484,17 @@ mod tests {
         assert_eq!(full.approval_timeout().as_secs_f64(), 30.0);
         assert_eq!(full.read_approval_mode(), ReadApprovalMode::Elicitation);
         assert!(full.allow_without_elicitation());
+        assert_eq!(
+            full.post_action_capture(),
+            PostActionCapture::AfterDelay {
+                delay_ms: CaptureDelayMs::new(750).unwrap()
+            }
+        );
+
+        // ZELLIJ_ACTION_READ_DELAY_MS=0 disables post-action capture
+        let dis_cap =
+            McpConfig::from_lookup(|k| (k == POST_ACTION_DELAY_ENV).then(|| "0".into())).unwrap();
+        assert_eq!(dis_cap.post_action_capture(), PostActionCapture::Disabled);
 
         // Client mode and explicit zellij mode
         let cli_cfg =
@@ -2178,14 +2506,18 @@ mod tests {
                 .unwrap();
         assert_eq!(zj_cfg.read_approval_mode(), ReadApprovalMode::Zellij);
 
-        // Blank env values fall back cleanly (ZELLIJ_READ_APPROVAL defaults to Zellij)
+        // Blank env values fall back cleanly (ZELLIJ_READ_APPROVAL defaults to Zellij, delay defaults to 250ms)
         let blank = McpConfig::from_lookup(|_| Some("   ".into())).unwrap();
         assert_eq!(blank.zellij_bin(), "zellij");
         assert!(blank.session().is_none());
         assert_eq!(blank.read_approval_mode(), ReadApprovalMode::Zellij);
         assert!(!blank.allow_without_elicitation());
+        assert_eq!(
+            blank.post_action_capture(),
+            PostActionCapture::default_after_delay()
+        );
 
-        // Invalid timeout / pipe_name / session / bin / plugin_url / plugin_configuration / read_approval rejected
+        // Invalid timeout / pipe_name / session / bin / plugin_url / plugin_configuration / read_approval / delay rejected
         assert!(McpConfig::from_lookup(|k| (k == "ZELLIJ_APPROVAL_TIMEOUT").then(|| "0".into())).is_err());
         assert!(McpConfig::from_lookup(|k| (k == "ZELLIJ_APPROVAL_TIMEOUT").then(|| "NaN".into())).is_err());
         assert!(McpConfig::from_lookup(|k| (k == "ZELLIJ_APPROVAL_TIMEOUT").then(|| "inf".into())).is_err());
@@ -2195,6 +2527,9 @@ mod tests {
         assert!(McpConfig::from_lookup(|k| (k == "ZELLIJ_PLUGIN_URL").then(|| "--inject".into())).is_err());
         assert!(McpConfig::from_lookup(|k| (k == "ZELLIJ_PLUGIN_CONFIGURATION").then(|| "a\nb".into())).is_err());
         assert!(McpConfig::from_lookup(|k| (k == READ_APPROVAL_MODE_ENV).then(|| "bogus".into())).is_err());
+        assert!(McpConfig::from_lookup(|k| (k == POST_ACTION_DELAY_ENV).then(|| "5001".into())).is_err());
+        assert!(McpConfig::from_lookup(|k| (k == POST_ACTION_DELAY_ENV).then(|| "-1".into())).is_err());
+        assert!(McpConfig::from_lookup(|k| (k == POST_ACTION_DELAY_ENV).then(|| "abc".into())).is_err());
     }
 
     #[test]
@@ -2259,6 +2594,18 @@ mod tests {
         assert_eq!(tools[4]["annotations"], rw_ann);
         for t in &tools[1..] {
             assert_eq!(t["inputSchema"]["properties"]["session"]["type"], "string");
+        }
+        for t in &tools[3..] {
+            assert_eq!(t["inputSchema"]["properties"]["wait_ms"]["type"], "integer");
+            assert_eq!(t["inputSchema"]["properties"]["wait_ms"]["minimum"], 0);
+            assert_eq!(
+                t["inputSchema"]["properties"]["wait_ms"]["maximum"],
+                MAX_POST_ACTION_DELAY_MS
+            );
+            assert!(t["description"]
+                .as_str()
+                .unwrap()
+                .contains("visible plain-text screen"));
         }
 
         // tools/call error branches: non-object params, missing name, non-object arguments, unknown tool
@@ -2464,12 +2811,13 @@ mod tests {
 
     #[test]
     fn send_command_and_send_text_use_stdin_and_plugin_config() {
-        let decision = json!({"id": "req-abc", "approved": true, "pane_id": "terminal_2"});
+        let decision_str = approved_json("req-abc", "terminal_2", "manual");
         let srv = make_server(
             test_config(),
             vec![
-                ok_out(&format!("{decision}\n")),
-                ok_out("{\"id\":\"req-abc\",\"approved\":false,\"pane_id\":\"terminal_1\",\"reason\":\"no\"}\n"),
+                ok_out(&format!("{decision_str}\n")),
+                ok_out("pytest passed\n"),
+                ok_out(&format!("{}\n", rejected_json("req-abc", "terminal_1", "no"))),
             ],
         );
 
@@ -2479,9 +2827,22 @@ mod tests {
             .clone();
         let res = srv.call_tool("send_command", &cmd_args).unwrap();
         assert_eq!(res["isError"], false);
+        let env: ActionResponse =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(res["content"][0]["text"].as_str().unwrap()).unwrap(),
-            decision
+            env,
+            ActionResponse {
+                decision: ApprovalDecision::Approved {
+                    id: "req-abc".into(),
+                    pane_id: "terminal_2".into(),
+                    mode: ApprovalModeUsed::Manual,
+                },
+                observation: PostActionObservation::Ok {
+                    pane_id: "terminal_2".into(),
+                    output: "pytest passed\n".into(),
+                    byte_len: "pytest passed\n".len(),
+                },
+            }
         );
 
         // Verify payload is delivered via stdin, NOT argv, and --plugin-configuration is set
@@ -2507,17 +2868,41 @@ mod tests {
         assert_eq!(wire.pane_id, "terminal_2");
         assert_eq!(wire.text, "pytest -q");
         assert!(wire.press_enter);
+        assert_eq!(wire.capture_after, PostActionCapture::default_after_delay());
         assert_eq!(wire.expires_at_epoch_ms, Some(1_045_000));
 
-        // send_text sets press_enter=false
+        // Verify post-action dump-screen invocation (no list-panes, plain visible screen)
+        assert_eq!(
+            srv.runner.calls()[1],
+            CommandSpec {
+                program: "zellij".into(),
+                args: vec![
+                    "--session".into(),
+                    "work".into(),
+                    "action".into(),
+                    "dump-screen".into(),
+                    "--pane-id".into(),
+                    "terminal_2".into(),
+                ],
+                stdin: None,
+                timeout: Duration::from_secs(15),
+            }
+        );
+
+        // send_text rejected sets press_enter=false and skips dump-screen
         let txt_args = json!({"pane_id": "terminal_1", "text": "hello"})
             .as_object()
             .unwrap()
             .clone();
         let res2 = srv.call_tool("send_text", &txt_args).unwrap();
         assert_eq!(res2["isError"], false);
+        let env2: ActionResponse =
+            serde_json::from_str(res2["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(env2.observation, PostActionObservation::Skipped);
+        assert!(!env2.decision.is_approved());
+        assert_eq!(srv.runner.calls().len(), 3);
         let wire2: WireWriteRequest =
-            serde_json::from_str(srv.runner.calls()[1].stdin.as_deref().unwrap().trim()).unwrap();
+            serde_json::from_str(srv.runner.calls()[2].stdin.as_deref().unwrap().trim()).unwrap();
         assert!(!wire2.press_enter);
     }
 
@@ -2535,9 +2920,10 @@ mod tests {
         );
         let srv1 = make_server(
             cfg1,
-            vec![ok_out(
-                "{\"id\":\"req-abc\",\"approved\":true,\"pane_id\":\"terminal_1\"}\n",
-            )],
+            vec![
+                ok_out(&format!("{}\n", approved_json("req-abc", "terminal_1", "auto"))),
+                ok_out("screen\n"),
+            ],
         );
         let args = json!({"pane_id": "terminal_1", "command": "ls"})
             .as_object()
@@ -2556,14 +2942,20 @@ mod tests {
                 "pipe_name=custom,auto_approve=true",
             ]
         );
+        // No --session on post-action dump-screen when session is None
+        assert_eq!(
+            srv1.runner.calls()[1].args,
+            vec!["action", "dump-screen", "--pane-id", "terminal_1"]
+        );
 
         // No plugin_url omits --plugin and --plugin-configuration
         let cfg2 = McpConfig::from_lookup(|_| None).unwrap();
         let srv2 = make_server(
             cfg2,
-            vec![ok_out(
-                "{\"id\":\"req-abc\",\"approved\":true,\"pane_id\":\"terminal_1\"}\n",
-            )],
+            vec![
+                ok_out(&format!("{}\n", approved_json("req-abc", "terminal_1", "manual"))),
+                ok_out("screen\n"),
+            ],
         );
         assert_eq!(srv2.call_tool("send_command", &args).unwrap()["isError"], false);
         assert_eq!(srv2.runner.calls()[0].args, vec!["pipe", "--name", "yamcp"]);
@@ -2575,11 +2967,15 @@ mod tests {
             test_config(),
             vec![
                 Err(RunnerError::TimedOut),
+                ok_out(&format!(
+                    "{}\n",
+                    expired_json("req-abc", "terminal_1", "Request expired before approval.")
+                )),
                 Err(RunnerError::Io("not found".into())),
                 fail_out(Some(1), "", "pipe error"),
                 ok_out("   \n"),
                 ok_out("not valid json\x1b[31m\n"),
-                ok_out("{\"id\":\"req-other\",\"approved\":true,\"pane_id\":\"terminal_1\"}\n"),
+                ok_out(&format!("{}\n", approved_json("req-other", "terminal_1", "manual"))),
             ],
         );
 
@@ -2599,6 +2995,34 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(srv.call_tool("send_command", &oversized).unwrap()["isError"], true);
+        for bad_wait in [
+            json!(-1),
+            json!(5001),
+            json!(u64::MAX),
+            json!(1.5),
+            json!(100.0),
+            json!("250"),
+            json!("untrusted\u{202E}secret_injection"),
+            json!(true),
+            json!(false),
+            json!([]),
+            json!({}),
+        ] {
+            let args = json!({"pane_id": "1", "command": "ls", "wait_ms": bad_wait})
+                .as_object()
+                .unwrap()
+                .clone();
+            let err_res = srv.call_tool("send_command", &args).unwrap();
+            assert_eq!(
+                err_res["isError"], true,
+                "expected invalid wait_ms error for {bad_wait}"
+            );
+            let err_text = err_res["content"][0]["text"].as_str().unwrap();
+            assert!(
+                !err_text.contains("secret_injection") && !err_text.contains('\u{202E}'),
+                "invalid wait_ms error must not echo untrusted string/bidi: {err_text:?}"
+            );
+        }
         assert!(srv.runner.calls().is_empty());
 
         let valid = json!({"pane_id": "terminal_1", "command": "ls"})
@@ -2606,12 +3030,23 @@ mod tests {
             .unwrap()
             .clone();
 
-        // Timeout
+        // Client timeout -> ActionResponse { decision: Expired, observation: Skipped }, isError: true
         let t = srv.call_tool("send_command", &valid).unwrap();
         assert_eq!(t["isError"], true);
-        let t_json: Value = serde_json::from_str(t["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(t_json["approved"], false);
-        assert!(t_json["reason"].as_str().unwrap().contains("Timed out"));
+        let t_env: ActionResponse =
+            serde_json::from_str(t["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(matches!(t_env.decision, ApprovalDecision::Expired { .. }));
+        assert!(t_env.decision.reason().unwrap().contains("Timed out"));
+        assert_eq!(t_env.observation, PostActionObservation::Skipped);
+
+        // Plugin-returned Expired decision -> ActionResponse { decision: Expired, observation: Skipped }, isError: true
+        let exp = srv.call_tool("send_command", &valid).unwrap();
+        assert_eq!(exp["isError"], true);
+        let exp_env: ActionResponse =
+            serde_json::from_str(exp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(matches!(exp_env.decision, ApprovalDecision::Expired { .. }));
+        assert!(exp_env.decision.reason().unwrap().contains("expired"));
+        assert_eq!(exp_env.observation, PostActionObservation::Skipped);
 
         // IO error, non-zero exit, empty output, invalid JSON decision, mismatched decision id
         for expected in [
@@ -2731,21 +3166,25 @@ mod tests {
                 ok_out(secret_screen),
                 // 3. read_pane nonexistent pane (list-panes only)
                 ok_out(list_json),
-                // 4. send_command manual approve
-                ok_out(r#"{"id":"req-abc","approved":true,"pane_id":"terminal_1"}"#),
-                // 5. send_command auto approve
-                ok_out(r#"{"id":"req-abc","approved":true,"auto_approved":true,"pane_id":"terminal_1"}"#),
-                // 6. send_command reject
-                ok_out(r#"{"id":"req-abc","approved":false,"pane_id":"terminal_1","reason":"user said no"}"#),
-                // 7. send_command timeout
+                // 4. send_command manual approve + post-action dump-screen
+                ok_out(&approved_json("req-abc", "terminal_1", "manual")),
+                ok_out(secret_screen),
+                // 5. send_command auto approve + post-action dump-screen
+                ok_out(&approved_json("req-abc", "terminal_1", "auto")),
+                ok_out("auto screen\n"),
+                // 6. send_command reject (no dump-screen)
+                ok_out(&rejected_json("req-abc", "terminal_1", "user said no")),
+                // 7. send_command timeout (no dump-screen)
                 Err(RunnerError::TimedOut),
-                // 8. send_text manual approve
-                ok_out(r#"{"id":"req-abc","approved":true,"pane_id":"terminal_1"}"#),
+                // 8. send_text manual approve + post-action dump-screen
+                ok_out(&approved_json("req-abc", "terminal_1", "manual")),
+                ok_out("typed text\n"),
             ]),
             || 1_797_792_301_123, // 2026-12-20T18:45:01.123Z
             || RequestId::parse("req-abc").unwrap(),
             sink,
-        );
+        )
+        .with_sleeper(NoopSleeper);
 
         // 1. list_panes
         assert_eq!(srv.call_tool("list_panes", &Map::new()).unwrap()["isError"], false);
@@ -2787,7 +3226,7 @@ mod tests {
         assert_eq!(srv.call_tool("send_command", &bad_args).unwrap()["isError"], true);
 
         let entries = srv.audit.entries();
-        assert_eq!(entries.len(), 9);
+        assert_eq!(entries.len(), 12);
         assert!(entries.iter().all(|e| e.timestamp == "2026-12-20T18:45:01.123Z"));
         assert!(entries.iter().all(|e| e.session.as_deref() == Some("work")));
 
@@ -2811,7 +3250,7 @@ mod tests {
         assert_eq!(entries[2].outcome, AuditOutcome::Error);
         assert!(entries[2].reason.as_deref().unwrap().contains("not found"));
 
-        // Verify send_command outcomes
+        // Verify send_command manual + post-action read_pane entry (never logs screen!)
         assert_eq!(entries[3].event, AuditEvent::SendCommand);
         assert_eq!(entries[3].outcome, AuditOutcome::ApprovedManual);
         assert_eq!(entries[3].payload.as_deref(), Some("echo hi"));
@@ -2819,21 +3258,41 @@ mod tests {
         assert_eq!(entries[3].request_id.as_deref(), Some("req-abc"));
         assert_eq!(entries[3].pipe_name.as_deref(), Some("yamcp"));
 
-        assert_eq!(entries[4].outcome, AuditOutcome::ApprovedAuto);
-        assert_eq!(entries[5].outcome, AuditOutcome::Rejected);
-        assert_eq!(entries[5].reason.as_deref(), Some("user said no"));
-        assert_eq!(entries[6].outcome, AuditOutcome::TimedOut);
+        assert_eq!(entries[4].event, AuditEvent::ReadPane);
+        assert_eq!(entries[4].outcome, AuditOutcome::Ok);
+        assert_eq!(entries[4].request_id.as_deref(), Some("req-abc"));
+        assert_eq!(entries[4].pane_id.as_deref(), Some("terminal_1"));
+        assert_eq!(entries[4].full, Some(false));
+        assert_eq!(entries[4].ansi, Some(false));
+        assert_eq!(entries[4].payload, None);
+        assert_eq!(entries[4].byte_len, Some(secret_screen.len()));
+        assert!(!serde_json::to_string(&entries[4])
+            .unwrap()
+            .contains("SUPER_SECRET_SCROLLBACK_TOKEN_XYZ"));
 
-        // Verify send_text entry
-        assert_eq!(entries[7].event, AuditEvent::SendText);
-        assert_eq!(entries[7].press_enter, Some(false));
-        assert_eq!(entries[7].payload.as_deref(), Some("raw input"));
-        assert_eq!(entries[7].outcome, AuditOutcome::ApprovedManual);
+        // Verify auto-approve + post-action read_pane
+        assert_eq!(entries[5].event, AuditEvent::SendCommand);
+        assert_eq!(entries[5].outcome, AuditOutcome::ApprovedAuto);
+        assert_eq!(entries[6].event, AuditEvent::ReadPane);
+        assert_eq!(entries[6].outcome, AuditOutcome::Ok);
+
+        // Verify reject and timeout (no ReadPane entries)
+        assert_eq!(entries[7].outcome, AuditOutcome::Rejected);
+        assert_eq!(entries[7].reason.as_deref(), Some("user said no"));
+        assert_eq!(entries[8].outcome, AuditOutcome::TimedOut);
+
+        // Verify send_text entry + post-action read_pane
+        assert_eq!(entries[9].event, AuditEvent::SendText);
+        assert_eq!(entries[9].press_enter, Some(false));
+        assert_eq!(entries[9].payload.as_deref(), Some("raw input"));
+        assert_eq!(entries[9].outcome, AuditOutcome::ApprovedManual);
+        assert_eq!(entries[10].event, AuditEvent::ReadPane);
+        assert_eq!(entries[10].outcome, AuditOutcome::Ok);
 
         // Verify validation error entry
-        assert_eq!(entries[8].event, AuditEvent::SendCommand);
-        assert_eq!(entries[8].outcome, AuditOutcome::Error);
-        assert_eq!(entries[8].pane_id.as_deref(), Some("plugin_2"));
+        assert_eq!(entries[11].event, AuditEvent::SendCommand);
+        assert_eq!(entries[11].outcome, AuditOutcome::Error);
+        assert_eq!(entries[11].pane_id.as_deref(), Some("plugin_2"));
     }
 
     #[test]
@@ -3000,17 +3459,20 @@ mod tests {
                 // Explicit session overrides ZELLIJ_SESSION on read_pane (list-panes + dump-screen)
                 ok_out(panes_json),
                 ok_out("hello"),
-                // Explicit session overrides ZELLIJ_SESSION on send_command
-                ok_out(r#"{"id":"req-abc","approved":true,"pane_id":"terminal_1"}"#),
-                // Null session falls back to ZELLIJ_SESSION="work" on send_text
-                ok_out(r#"{"id":"req-abc","approved":true,"pane_id":"terminal_1"}"#),
+                // Explicit session overrides ZELLIJ_SESSION on send_command (pipe + dump-screen)
+                ok_out(&approved_json("req-abc", "terminal_1", "manual")),
+                ok_out("cmd screen"),
+                // Null session falls back to ZELLIJ_SESSION="work" on send_text (pipe + dump-screen)
+                ok_out(&approved_json("req-abc", "terminal_1", "manual")),
+                ok_out("txt screen"),
                 // Error WITH explicit session does NOT append ambiguous-session hint
                 fail_out(Some(1), "", "There are multiple sessions running"),
             ]),
             || 1_797_792_301_123,
             || RequestId::parse("req-abc").unwrap(),
             sink,
-        );
+        )
+        .with_sleeper(NoopSleeper);
 
         let override_lp = json!({"session": "other-sess"}).as_object().unwrap().clone();
         assert_eq!(srv.call_tool("list_panes", &override_lp).unwrap()["isError"], false);
@@ -3033,13 +3495,15 @@ mod tests {
             .clone();
         assert_eq!(srv.call_tool("send_command", &override_sc).unwrap()["isError"], false);
         assert_eq!(srv.runner.calls()[3].args[..2], ["--session", "other-sess"]);
+        assert_eq!(srv.runner.calls()[4].args[..2], ["--session", "other-sess"]);
 
         let null_st = json!({"session": null, "pane_id": "1", "text": "hi"})
             .as_object()
             .unwrap()
             .clone();
         assert_eq!(srv.call_tool("send_text", &null_st).unwrap()["isError"], false);
-        assert_eq!(srv.runner.calls()[4].args[..2], ["--session", "work"]);
+        assert_eq!(srv.runner.calls()[5].args[..2], ["--session", "work"]);
+        assert_eq!(srv.runner.calls()[6].args[..2], ["--session", "work"]);
 
         // Error with session=Some(...) does not append ambiguous hint
         let no_hint = srv.call_tool("list_panes", &override_lp).unwrap();
@@ -3061,7 +3525,9 @@ mod tests {
         assert_eq!(entries[0].session.as_deref(), Some("other-sess"));
         assert_eq!(entries[1].session.as_deref(), Some("other-sess"));
         assert_eq!(entries[2].session.as_deref(), Some("other-sess"));
-        assert_eq!(entries[3].session.as_deref(), Some("work"));
+        assert_eq!(entries[3].session.as_deref(), Some("other-sess"));
+        assert_eq!(entries[4].session.as_deref(), Some("work"));
+        assert_eq!(entries[5].session.as_deref(), Some("work"));
 
         // Server with NO configured ZELLIJ_SESSION omits --session and adds hint on ambiguous-session errors
         let no_sess_cfg = McpConfig::from_lookup(|_| None)
@@ -3365,12 +3831,14 @@ mod tests {
                 ok_out("work [Created 1m ago]\n"),
                 ok_out(panes_json),
                 ok_out("secret screen"),
-                ok_out(r#"{"id":"req-abc","approved":true,"pane_id":"terminal_1"}"#),
+                ok_out(&approved_json("req-abc", "terminal_1", "manual")),
+                ok_out("after echo ok\n"),
             ]),
             || 1_797_792_301_123,
             || RequestId::parse("req-abc").unwrap(),
             sink_el,
-        );
+        )
+        .with_sleeper(NoopSleeper);
 
         let stream = [
             // Initialize advertising elicitation
@@ -3465,9 +3933,9 @@ mod tests {
         assert_eq!(by_id(11)["result"]["isError"], true);
         assert!(by_id(11)["result"]["content"][0]["text"].as_str().unwrap().contains("EOF"));
 
-        // Verify audit outcomes (10 tool invocations recorded)
+        // Verify audit outcomes (10 tool invocations + 1 post-action read_pane recorded)
         let audit = srv_el.audit.entries();
-        assert_eq!(audit.len(), 10);
+        assert_eq!(audit.len(), 11);
         assert_eq!((audit[0].event, audit[0].outcome), (AuditEvent::ListSessions, AuditOutcome::Ok));
         assert_eq!((audit[1].event, audit[1].outcome), (AuditEvent::ListPanes, AuditOutcome::Rejected));
         assert_eq!((audit[2].event, audit[2].outcome), (AuditEvent::ReadPane, AuditOutcome::Ok));
@@ -3478,7 +3946,8 @@ mod tests {
         assert_eq!((audit[6].event, audit[6].outcome), (AuditEvent::ListPanes, AuditOutcome::Error));
         assert_eq!((audit[7].event, audit[7].outcome), (AuditEvent::ReadPane, AuditOutcome::Rejected));
         assert_eq!((audit[8].event, audit[8].outcome), (AuditEvent::SendCommand, AuditOutcome::ApprovedManual));
-        assert_eq!((audit[9].event, audit[9].outcome), (AuditEvent::ListSessions, AuditOutcome::Error));
+        assert_eq!((audit[9].event, audit[9].outcome), (AuditEvent::ReadPane, AuditOutcome::Ok));
+        assert_eq!((audit[10].event, audit[10].outcome), (AuditEvent::ListSessions, AuditOutcome::Error));
 
         // 3. Test elicitation response TooLong, UnavailableElicitationChannel, and default-session prompts
         let no_sess = McpConfig::from_lookup(|_| None)
@@ -3610,29 +4079,29 @@ mod tests {
             default_cfg,
             FakeRunner::new(vec![
                 // (a) list_sessions: pipe approved -> runs list-sessions
-                ok_out(r#"{"id":"req-abc","approved":true,"pane_id":""}"#),
+                ok_out(&approved_json("req-abc", "", "manual")),
                 ok_out("work [Created 1m ago]\n"),
                 // (b) list_sessions: pipe rejected -> does NOT run list-sessions
-                ok_out(r#"{"id":"req-abc","approved":false,"pane_id":"","reason":"user said no"}"#),
+                ok_out(&rejected_json("req-abc", "", "user said no")),
                 // (c) list_sessions: pipe timed out -> AuditOutcome::TimedOut
                 Err(RunnerError::TimedOut),
                 // (d) list_sessions: pipe mismatched id -> AuditOutcome::Error
-                ok_out(r#"{"id":"req-wrong","approved":true,"pane_id":""}"#),
+                ok_out(&approved_json("req-wrong", "", "manual")),
                 // (e) list_panes (explicit session override): pipe auto-approved -> runs list-panes
-                ok_out(r#"{"id":"req-abc","approved":true,"auto_approved":true,"pane_id":""}"#),
+                ok_out(&approved_json("req-abc", "", "auto")),
                 ok_out(panes_json),
                 // (f) list_panes: pipe rejected
-                ok_out(r#"{"id":"req-abc","approved":false,"pane_id":""}"#),
+                ok_out(&rejected_json("req-abc", "", "no")),
                 // (g) list_panes: pipe timed out
                 Err(RunnerError::TimedOut),
                 // (h) list_panes: pipe error
                 Err(RunnerError::Io("pipe io fail".into())),
                 // (i) read_pane (plugin_2, full=true, ansi=true): pipe approved -> list-panes + dump-screen
-                ok_out(r#"{"id":"req-abc","approved":true,"pane_id":"plugin_2"}"#),
+                ok_out(&approved_json("req-abc", "plugin_2", "session")),
                 ok_out(panes_json),
                 ok_out("plugin output"),
                 // (j) read_pane: pipe rejected -> does NOT run list-panes or dump-screen
-                ok_out(r#"{"id":"req-abc","approved":false,"pane_id":"terminal_1","reason":"nope"}"#),
+                ok_out(&rejected_json("req-abc", "terminal_1", "nope")),
                 // (k) read_pane: pipe timed out
                 Err(RunnerError::TimedOut),
                 // (l) read_pane: pipe error (empty stdout)
@@ -3641,7 +4110,8 @@ mod tests {
             || 1_797_792_301_000,
             || RequestId::parse("req-abc").unwrap(),
             sink_z,
-        );
+        )
+        .with_sleeper(NoopSleeper);
 
         // (a) list_sessions approved
         let ls_ok = srv_z.call_tool("list_sessions", &Map::new()).unwrap();
@@ -3885,9 +4355,10 @@ mod tests {
         // Verify CommandSpec passes exact Windows binary and literal file:/C:/... URI
         let srv = make_server(
             cfg,
-            vec![ok_out(
-                "{\"id\":\"req-abc\",\"approved\":true,\"pane_id\":\"terminal_1\"}\r\n",
-            )],
+            vec![
+                ok_out(&format!("{}\r\n", approved_json("req-abc", "terminal_1", "manual"))),
+                ok_out("dir output\r\n"),
+            ],
         );
         let cmd_args = json!({"pane_id": "terminal_1", "command": "dir"})
             .as_object()
@@ -3954,5 +4425,528 @@ mod tests {
         let reply: Value = serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
         assert_eq!(reply["id"], 1);
         assert_eq!(reply["result"], json!({}));
+    }
+
+    #[test]
+    fn post_action_observation_complete_outcome_matrix_sleeper_and_audit_mcdc() {
+        // 1. Approved + capture Ok, TimedOut, non-zero exit, IO error, and Disabled (via wait_ms=0),
+        //    plus explicit wait_ms override (1ms, 5000ms, null) and Rejected / TimedOut / Error.
+        let secret_output = "POST_ACTION_SECRET_ENV_VALUE=supersecret123\n$ ";
+        let sink = RecordingAuditSink::default();
+        let srv = ZellijMcpServer::with_audit_sink(
+            test_config(), // default post_action_capture = 250ms, session = "work"
+            FakeRunner::new(vec![
+                // Case 1: send_command Approved(manual) + default 250ms -> dump-screen Ok
+                ok_out(&approved_json("req-1", "terminal_1", "manual")),
+                ok_out(secret_output),
+                // Case 2: send_command Approved(auto) + wait_ms=1 -> dump-screen TimedOut
+                ok_out(&approved_json("req-2", "terminal_1", "auto")),
+                Err(RunnerError::TimedOut),
+                // Case 3: send_command Approved(manual) + wait_ms=5000 -> dump-screen non-zero exit
+                ok_out(&approved_json("req-3", "terminal_1", "manual")),
+                fail_out(Some(1), "", "pane closed"),
+                // Case 4: send_text Approved(manual) + wait_ms=null (uses config 250ms) -> dump-screen IO error
+                ok_out(&approved_json("req-4", "terminal_2", "manual")),
+                Err(RunnerError::Io("broken pipe".into())),
+                // Case 4b: send_text Approved(manual) + capture Ok
+                ok_out(&approved_json("req-5", "terminal_2", "manual")),
+                ok_out("typed_ok_prompt> "),
+                // Case 5: send_command Approved(manual) + wait_ms=0 (Disabled) -> NO dump-screen!
+                ok_out(&approved_json("req-6", "terminal_1", "manual")),
+                // Case 6: send_command Rejected -> NO sleep, NO dump-screen
+                ok_out(&rejected_json("req-7", "terminal_1", "denied")),
+                // Case 7: send_command client TimedOut -> NO sleep, NO dump-screen
+                Err(RunnerError::TimedOut),
+                // Case 7b: send_command plugin-returned Expired -> NO sleep, NO dump-screen
+                ok_out(&expired_json("req-9", "terminal_1", "Request expired before approval.")),
+                // Case 8: send_command runner IO Error -> NO sleep, NO dump-screen
+                Err(RunnerError::Io("spawn fail".into())),
+                // Case 8b: send_command unexpected Session mode -> defense-in-depth Error, NO sleep, NO dump-screen
+                ok_out(&approved_json("req-11", "terminal_1", "session")),
+            ]),
+            || 1_797_792_301_123,
+            {
+                let seq = Cell::new(0u64);
+                move || {
+                    let n = seq.get() + 1;
+                    seq.set(n);
+                    RequestId::parse(&format!("req-{n}")).unwrap()
+                }
+            },
+            sink,
+        )
+        .with_sleeper(RecordingSleeper::default());
+
+        // Case 1: Approved + capture Ok
+        let c1 = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "env"}).as_object().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c1["isError"], false);
+        let env1: ActionResponse =
+            serde_json::from_str(c1["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            env1,
+            ActionResponse {
+                decision: ApprovalDecision::Approved {
+                    id: "req-1".into(),
+                    pane_id: "terminal_1".into(),
+                    mode: ApprovalModeUsed::Manual,
+                },
+                observation: PostActionObservation::Ok {
+                    pane_id: "terminal_1".into(),
+                    output: secret_output.into(),
+                    byte_len: secret_output.len(),
+                },
+            }
+        );
+
+        // Case 2: Approved + capture TimedOut -> isError MUST STILL BE false!
+        let c2 = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "sleep 99", "wait_ms": 1})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c2["isError"], false);
+        let env2: ActionResponse =
+            serde_json::from_str(c2["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(env2.decision.approval_mode(), Some(ApprovalModeUsed::Auto));
+        assert!(matches!(
+            env2.observation,
+            PostActionObservation::Error { ref pane_id, ref message }
+                if pane_id == "terminal_1" && message.contains("Timed out")
+        ));
+
+        // Case 3: Approved + capture non-zero exit -> isError MUST STILL BE false!
+        let c3 = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "exit", "wait_ms": 5000})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c3["isError"], false);
+        let env3: ActionResponse =
+            serde_json::from_str(c3["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(matches!(
+            env3.observation,
+            PostActionObservation::Error { ref pane_id, ref message }
+                if pane_id == "terminal_1" && message.contains("pane closed")
+        ));
+
+        // Case 4: send_text Approved + wait_ms=null -> capture IO error, isError MUST STILL BE false!
+        let c4 = srv
+            .call_tool(
+                "send_text",
+                json!({"pane_id": "terminal_2", "text": "abc", "wait_ms": null})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c4["isError"], false);
+        let env4: ActionResponse =
+            serde_json::from_str(c4["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(matches!(
+            env4.observation,
+            PostActionObservation::Error { ref pane_id, ref message }
+                if pane_id == "terminal_2" && message.contains("broken pipe")
+        ));
+
+        // Case 4b: send_text Approved + capture Ok
+        let c4b = srv
+            .call_tool(
+                "send_text",
+                json!({"pane_id": "terminal_2", "text": "hello", "wait_ms": 100})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c4b["isError"], false);
+        let env4b: ActionResponse =
+            serde_json::from_str(c4b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            env4b,
+            ActionResponse {
+                decision: ApprovalDecision::Approved {
+                    id: "req-5".into(),
+                    pane_id: "terminal_2".into(),
+                    mode: ApprovalModeUsed::Manual,
+                },
+                observation: PostActionObservation::Ok {
+                    pane_id: "terminal_2".into(),
+                    output: "typed_ok_prompt> ".into(),
+                    byte_len: "typed_ok_prompt> ".len(),
+                },
+            }
+        );
+
+        // Case 5: Approved + wait_ms=0 overrides config -> Disabled, NO sleep, NO dump-screen
+        let c5 = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "echo quiet", "wait_ms": 0})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c5["isError"], false);
+        let env5: ActionResponse =
+            serde_json::from_str(c5["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(env5.decision.is_approved());
+        assert_eq!(env5.observation, PostActionObservation::Skipped);
+        // Verify wire request for Case 5 carried capture_after=Disabled (omitted in JSON)
+        let calls = srv.runner.calls();
+        let call5_stdin = calls[10].stdin.as_deref().unwrap();
+        let wire5: WireWriteRequest = serde_json::from_str(call5_stdin.trim()).unwrap();
+        assert_eq!(wire5.capture_after, PostActionCapture::Disabled);
+
+        // Case 6: Rejected -> Skipped, isError: false
+        let c6 = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "rm -rf /tmp/x"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c6["isError"], false);
+        let env6: ActionResponse =
+            serde_json::from_str(c6["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(!env6.decision.is_approved());
+        assert_eq!(env6.observation, PostActionObservation::Skipped);
+
+        // Case 7: Client Approval TimedOut -> Expired + Skipped, isError: true
+        let c7 = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "ls"}).as_object().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c7["isError"], true);
+        let env7: ActionResponse =
+            serde_json::from_str(c7["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(matches!(env7.decision, ApprovalDecision::Expired { .. }));
+        assert_eq!(env7.observation, PostActionObservation::Skipped);
+
+        // Case 7b: Plugin-returned Expired -> Expired + Skipped, isError: true, NO sleep, NO dump-screen
+        let c7b = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "ls"}).as_object().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c7b["isError"], true);
+        let env7b: ActionResponse =
+            serde_json::from_str(c7b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(matches!(env7b.decision, ApprovalDecision::Expired { .. }));
+        assert_eq!(env7b.observation, PostActionObservation::Skipped);
+
+        // Case 8: Pipe IO Error -> plain error text, isError: true
+        let c8 = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "ls"}).as_object().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c8["isError"], true);
+        assert!(c8["content"][0]["text"].as_str().unwrap().contains("spawn fail"));
+
+        // Case 8b: Unexpected Session approval mode on write -> defense-in-depth Error, NO sleep, NO dump-screen
+        let c8b = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "ls"}).as_object().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c8b["isError"], true);
+        assert!(c8b["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("session-grant"));
+
+        // Case 9: Invalid wait_ms (numeric out-of-range + non-number with bidi) -> rejected before pipe, audited as Error without echoing untrusted string
+        let c9 = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "ls", "wait_ms": 5001})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c9["isError"], true);
+        let c9b = srv
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "ls", "wait_ms": "HUGE_UNTRUSTED_\u{202E}"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(c9b["isError"], true);
+
+        // Verify exact sleeper durations (ONLY Cases 1, 2, 3, 4, 4b slept!)
+        assert_eq!(
+            srv.sleeper.durations(),
+            vec![
+                Duration::from_millis(250),
+                Duration::from_millis(1),
+                Duration::from_millis(5_000),
+                Duration::from_millis(250),
+                Duration::from_millis(100),
+            ]
+        );
+
+        // Verify exact audit log sequence and that raw screen text & untrusted wait_ms strings NEVER appear in audit!
+        let entries = srv.audit.entries();
+        assert_eq!(entries.len(), 18);
+        for entry in &entries {
+            let line = serde_json::to_string(entry).unwrap();
+            assert!(
+                !line.contains("POST_ACTION_SECRET_ENV_VALUE"),
+                "Raw screen output leaked to audit log: {line}"
+            );
+            assert!(
+                !line.contains("HUGE_UNTRUSTED_") && !line.contains('\u{202E}'),
+                "Untrusted wait_ms payload leaked to audit log: {line}"
+            );
+        }
+        assert_eq!((entries[0].event, entries[0].outcome, entries[0].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::ApprovedManual, Some("req-1")));
+        assert_eq!((entries[1].event, entries[1].outcome, entries[1].request_id.as_deref()), (AuditEvent::ReadPane, AuditOutcome::Ok, Some("req-1")));
+        assert_eq!((entries[1].full, entries[1].ansi, entries[1].payload.as_deref(), entries[1].byte_len), (Some(false), Some(false), None, Some(secret_output.len())));
+
+        assert_eq!((entries[2].event, entries[2].outcome, entries[2].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::ApprovedAuto, Some("req-2")));
+        assert_eq!((entries[3].event, entries[3].outcome, entries[3].request_id.as_deref()), (AuditEvent::ReadPane, AuditOutcome::TimedOut, Some("req-2")));
+
+        assert_eq!((entries[4].event, entries[4].outcome, entries[4].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::ApprovedManual, Some("req-3")));
+        assert_eq!((entries[5].event, entries[5].outcome, entries[5].request_id.as_deref()), (AuditEvent::ReadPane, AuditOutcome::Error, Some("req-3")));
+
+        assert_eq!((entries[6].event, entries[6].outcome, entries[6].request_id.as_deref()), (AuditEvent::SendText, AuditOutcome::ApprovedManual, Some("req-4")));
+        assert_eq!((entries[7].event, entries[7].outcome, entries[7].request_id.as_deref()), (AuditEvent::ReadPane, AuditOutcome::Error, Some("req-4")));
+
+        assert_eq!((entries[8].event, entries[8].outcome, entries[8].request_id.as_deref()), (AuditEvent::SendText, AuditOutcome::ApprovedManual, Some("req-5")));
+        assert_eq!((entries[9].event, entries[9].outcome, entries[9].request_id.as_deref()), (AuditEvent::ReadPane, AuditOutcome::Ok, Some("req-5")));
+
+        assert_eq!((entries[10].event, entries[10].outcome, entries[10].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::ApprovedManual, Some("req-6")));
+        assert_eq!((entries[11].event, entries[11].outcome, entries[11].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::Rejected, Some("req-7")));
+        assert_eq!((entries[12].event, entries[12].outcome, entries[12].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::TimedOut, Some("req-8")));
+        assert_eq!((entries[13].event, entries[13].outcome, entries[13].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::TimedOut, Some("req-9")));
+        assert_eq!((entries[14].event, entries[14].outcome, entries[14].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::Error, Some("req-10")));
+        assert_eq!((entries[15].event, entries[15].outcome, entries[15].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::Error, Some("req-11")));
+        assert_eq!((entries[16].event, entries[16].outcome, entries[16].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::Error, None));
+        assert_eq!((entries[17].event, entries[17].outcome, entries[17].request_id.as_deref()), (AuditEvent::SendCommand, AuditOutcome::Error, None));
+
+        // 2. Config with post_action_capture = Disabled:
+        //    - Default call skips capture (no sleep, no dump-screen)
+        //    - Explicit wait_ms=150 overrides Disabled -> sleeps 150ms and runs dump-screen
+        let dis_cfg = test_config().with_post_action_capture(PostActionCapture::Disabled);
+        let srv_dis = ZellijMcpServer::new(
+            dis_cfg,
+            FakeRunner::new(vec![
+                ok_out(&approved_json("req-abc", "terminal_1", "manual")),
+                ok_out(&approved_json("req-abc", "terminal_1", "manual")),
+                ok_out("captured!\n"),
+            ]),
+            || 1_000_000,
+            || RequestId::parse("req-abc").unwrap(),
+        )
+        .with_sleeper(RecordingSleeper::default());
+
+        let r_skip = srv_dis
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "ls"}).as_object().unwrap(),
+            )
+            .unwrap();
+        let env_skip: ActionResponse =
+            serde_json::from_str(r_skip["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(env_skip.observation, PostActionObservation::Skipped);
+        assert!(srv_dis.sleeper.durations().is_empty());
+
+        let r_ovr = srv_dis
+            .call_tool(
+                "send_command",
+                json!({"pane_id": "terminal_1", "command": "ls", "wait_ms": 150})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        let env_ovr: ActionResponse =
+            serde_json::from_str(r_ovr["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            env_ovr.observation,
+            PostActionObservation::Ok {
+                pane_id: "terminal_1".into(),
+                output: "captured!\n".into(),
+                byte_len: "captured!\n".len(),
+            }
+        );
+        assert_eq!(srv_dis.sleeper.durations(), vec![Duration::from_millis(150)]);
+        // Verify wire request carried capture_after=AfterDelay(150ms)
+        let ovr_wire: WireWriteRequest =
+            serde_json::from_str(srv_dis.runner.calls()[1].stdin.as_deref().unwrap().trim())
+                .unwrap();
+        assert_eq!(
+            ovr_wire.capture_after,
+            PostActionCapture::AfterDelay {
+                delay_ms: CaptureDelayMs::new(150).unwrap()
+            }
+        );
+
+        // StdSleeper zero-duration smoke check
+        StdSleeper.sleep(Duration::ZERO);
+    }
+
+    #[test]
+    fn adversarial_mcp_parameters_bounded_and_sanitized_in_errors_and_audit() {
+        use crate::protocol::{contains_control_or_bidi, is_control_or_dangerous_format};
+
+        const MAX_ERR_BYTES: usize = 512;
+
+        let huge_50k = "x".repeat(50_000);
+        let huge_plugin_50k = format!("plugin_{huge_50k}");
+        let ansi_bidi = "bad\x1b[31mred\u{202E}spoof\u{200B}\r\n".to_string();
+        let plugin_ansi_bidi = format!("plugin_{ansi_bidi}");
+
+        let invalid_common: Vec<Value> = vec![
+            json!(huge_50k),
+            json!(ansi_bidi),
+            json!({"nested": "obj"}),
+            json!([1, 2, 3]),
+            json!(true),
+            json!(false),
+            json!(100.0),
+            json!(u64::MAX),
+            json!(-1),
+        ];
+
+        let mut invalid_pane_ids = invalid_common.clone();
+        invalid_pane_ids.push(json!(huge_plugin_50k));
+        invalid_pane_ids.push(json!(plugin_ansi_bidi));
+
+        let invalid_bools: Vec<Value> = vec![
+            json!(huge_50k),
+            json!(ansi_bidi),
+            json!({"nested": "obj"}),
+            json!([1, 2]),
+            json!(100.0),
+            json!(u64::MAX),
+            json!(-1),
+            json!(0),
+            json!(1),
+        ];
+
+        let invalid_payloads: Vec<Value> = vec![
+            json!(""),
+            json!("x".repeat(DEFAULT_MAX_PAYLOAD_BYTES + 1)),
+            json!({"nested": "obj"}),
+            json!([1, 2]),
+            json!(true),
+            json!(false),
+            json!(100.0),
+            json!(u64::MAX),
+            json!(-1),
+        ];
+
+        let assert_adversarial = |tool: &str, base: Value, param: &str, values: &[Value]| {
+            let sink = RecordingAuditSink::default();
+            let srv = ZellijMcpServer::with_audit_sink(
+                test_config(),
+                FakeRunner::new(vec![]), // must NEVER invoke runner
+                || 1_797_792_301_123,
+                || RequestId::parse("req-adv").unwrap(),
+                sink,
+            )
+            .with_sleeper(RecordingSleeper::default());
+
+            for (idx, val) in values.iter().enumerate() {
+                let mut args = base.as_object().unwrap().clone();
+                args.insert(param.to_string(), val.clone());
+
+                let res = srv.call_tool(tool, &args).unwrap();
+                assert_eq!(
+                    res["isError"], true,
+                    "expected isError=true for {tool}.{param} case #{idx}"
+                );
+
+                let err_text = res["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    err_text.len() <= MAX_ERR_BYTES,
+                    "{tool}.{param} case #{idx} error text too large ({} > {MAX_ERR_BYTES}): {:?}",
+                    err_text.len(),
+                    &err_text[..err_text.len().min(120)]
+                );
+                assert!(
+                    !contains_control_or_bidi(err_text)
+                        && !err_text.chars().any(is_control_or_dangerous_format),
+                    "{tool}.{param} case #{idx} leaked control/ANSI/bidi in error text: {err_text:?}"
+                );
+
+                let entries = srv.audit.entries();
+                let last = entries.last().expect("expected audit entry");
+                assert_eq!(last.outcome, AuditOutcome::Error);
+                let reason = last.reason.as_deref().expect("expected audit reason");
+                assert!(
+                    reason.len() <= MAX_ERR_BYTES,
+                    "{tool}.{param} case #{idx} audit reason too large ({} > {MAX_ERR_BYTES})",
+                    reason.len()
+                );
+                assert!(
+                    !contains_control_or_bidi(reason)
+                        && !reason.chars().any(is_control_or_dangerous_format),
+                    "{tool}.{param} case #{idx} leaked control/ANSI/bidi in audit reason: {reason:?}"
+                );
+                if let Some(pane_logged) = last.pane_id.as_deref() {
+                    assert!(
+                        pane_logged.len() <= MAX_ERR_BYTES,
+                        "{tool}.{param} case #{idx} audit pane_id too large ({} > {MAX_ERR_BYTES})",
+                        pane_logged.len()
+                    );
+                    assert!(
+                        !contains_control_or_bidi(pane_logged)
+                            && !pane_logged.chars().any(is_control_or_dangerous_format),
+                        "{tool}.{param} case #{idx} leaked control/ANSI/bidi in audit pane_id: {pane_logged:?}"
+                    );
+                }
+            }
+
+            assert!(
+                srv.runner.calls().is_empty(),
+                "{tool}.{param} must never spawn zellij on invalid input"
+            );
+            assert!(
+                srv.sleeper.durations().is_empty(),
+                "{tool}.{param} must never sleep on invalid input"
+            );
+        };
+
+        // list_panes: session
+        assert_adversarial("list_panes", json!({}), "session", &invalid_common);
+
+        // read_pane: session, pane_id (excluding valid plugin_N), full, ansi
+        let rp_base = json!({"pane_id": "terminal_1"});
+        assert_adversarial("read_pane", rp_base.clone(), "session", &invalid_common);
+        assert_adversarial("read_pane", rp_base.clone(), "pane_id", &invalid_pane_ids);
+        assert_adversarial("read_pane", rp_base.clone(), "full", &invalid_bools);
+        assert_adversarial("read_pane", rp_base, "ansi", &invalid_bools);
+
+        // send_command: session, pane_id, command, wait_ms
+        let sc_base = json!({"pane_id": "terminal_1", "command": "echo hi"});
+        assert_adversarial("send_command", sc_base.clone(), "session", &invalid_common);
+        assert_adversarial("send_command", sc_base.clone(), "pane_id", &invalid_pane_ids);
+        assert_adversarial("send_command", sc_base.clone(), "command", &invalid_payloads);
+        assert_adversarial("send_command", sc_base, "wait_ms", &invalid_common);
+
+        // send_text: session, pane_id, text, wait_ms
+        let st_base = json!({"pane_id": "terminal_1", "text": "hello"});
+        assert_adversarial("send_text", st_base.clone(), "session", &invalid_common);
+        assert_adversarial("send_text", st_base.clone(), "pane_id", &invalid_pane_ids);
+        assert_adversarial("send_text", st_base.clone(), "text", &invalid_payloads);
+        assert_adversarial("send_text", st_base, "wait_ms", &invalid_common);
     }
 }
