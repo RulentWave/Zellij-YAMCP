@@ -129,7 +129,23 @@ Write-Host @"
 
 Installation complete!
 
-1. Launch a Zellij session with the Approval Gate layout:
+1. Choose how to load the plugin:
+
+   Option A (Recommended — global load_plugins + plugins {} alias):
+   Add this to %APPDATA%\Zellij\config\config.kdl:
+
+     plugins {
+         yamcp location="$PluginUrl" {
+             pipe_name "yamcp"
+             popup_mode "on_request_auto_hide"
+             // notify "bell"
+         }
+     }
+     load_plugins {
+         yamcp
+     }
+
+   Option B (Dedicated split-pane layout):
      zellij --new-session-with-layout "$LayoutDest"
    (or pass --session <session> to pick a specific session name)
 
@@ -141,38 +157,31 @@ Installation complete!
       "command": "$BinDestJson",
       "args": [],
       "env": {
-        "ZELLIJ_PLUGIN_URL": "$PluginUrl",
+        "ZELLIJ_PLUGIN_URL": "yamcp",
         "ZELLIJ_PIPE_NAME": "yamcp",
-        "ZELLIJ_APPROVAL_TIMEOUT": "120",
-        "ZELLIJ_READ_APPROVAL": "zellij"
+        "ZELLIJ_APPROVAL_TIMEOUT": "120"
       }
     }
   }
 }
 
+   If using Option B without a plugins {} alias, set "ZELLIJ_PLUGIN_URL" to
+   "$PluginUrl" instead. When using the "yamcp" alias, leave
+   ZELLIJ_PLUGIN_CONFIGURATION unset.
+
+3. Verify your setup:
+     & "$BinDest" --check   (alias: doctor)
+   Already-running Zellij sessions must be restarted to load an updated .wasm
+   binary or new plugins {} alias. On first launch, press 'y' once to grant
+   plugin permissions.
+
 Notes:
-- Layout-independent setup (Zellij 0.45+ / 0.46+): define a plugins {} alias and load_plugins
-  in %APPDATA%\Zellij\config\config.kdl so you do not need a custom layout:
-
-    plugins {
-        yamcp location="$PluginUrl" {
-            pipe_name "yamcp"
-            popup_mode "on_request_auto_hide"
-            // notify "bell"
-        }
-    }
-    load_plugins {
-        yamcp
-    }
-
-  Then set "ZELLIJ_PLUGIN_URL": "yamcp" in mcp_config.json (omit ZELLIJ_PLUGIN_CONFIGURATION).
-- Verify your setup anytime with: & "$BinDest" --check (alias: doctor)
 - Omit ZELLIJ_SESSION to let the agent discover sessions dynamically via 'list_sessions'
   and target any session using the optional 'session' parameter. When multiple sessions exist,
   set ZELLIJ_APPROVAL_SESSION, pass 'session' to 'list_sessions', or name your primary session 'main'.
 - Read-only tools ('list_sessions', 'list_panes', 'read_pane') default to in-terminal
-  approval via the AI Approval Gate pane (ZELLIJ_READ_APPROVAL="zellij"). You can also
-  set "elicitation" or "client".
-- Sensitive activity logs default to: $AuditLogDefault
+  approval via the AI Approval Gate pane (ZELLIJ_READ_APPROVAL="zellij", with 's' to
+  allow for the session). You can also set "elicitation" or "client".
+- Activity logs default to: $AuditLogDefault
   (disable with "ZELLIJ_YAMCP_LOG": "off").
 "@

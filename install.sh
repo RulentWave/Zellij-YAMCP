@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build and install zellij-yamcp (WASM plugin + native MCP server + layout).
 # Uses literal $HOME paths (never canonicalized across symlinks like /home -> /var/home)
-# because Zellij 0.45.1 matches `file:` plugin URLs literally.
+# because Zellij 0.44+ matches `file:` plugin URLs literally.
 
 if [[ -z "${HOME:-}" ]]; then
     echo "Error: HOME environment variable must be set." >&2
@@ -101,7 +101,23 @@ cat <<EOF
 
 Installation complete!
 
-1. Launch a Zellij session with the Approval Gate layout:
+1. Choose how to load the plugin:
+
+   Option A (Recommended — global load_plugins + plugins {} alias):
+   Add this to ~/.config/zellij/config.kdl:
+
+     plugins {
+         yamcp location="file:${WASM_DEST}" {
+             pipe_name "yamcp"
+             popup_mode "on_request_auto_hide"
+             // notify "bell"
+         }
+     }
+     load_plugins {
+         yamcp
+     }
+
+   Option B (Dedicated split-pane layout):
      zellij --new-session-with-layout "${LAYOUT_DEST}"
    (or pass --session <session> to pick a specific session name)
 
@@ -113,7 +129,7 @@ Installation complete!
       "command": "${BIN_DEST}",
       "args": [],
       "env": {
-        "ZELLIJ_PLUGIN_URL": "file:${WASM_DEST}",
+        "ZELLIJ_PLUGIN_URL": "yamcp",
         "ZELLIJ_PIPE_NAME": "yamcp",
         "ZELLIJ_APPROVAL_TIMEOUT": "120"
       }
@@ -121,23 +137,17 @@ Installation complete!
   }
 }
 
+   If using Option B without a plugins {} alias, set "ZELLIJ_PLUGIN_URL" to
+   "file:${WASM_DEST}" instead. When using the "yamcp" alias, leave
+   ZELLIJ_PLUGIN_CONFIGURATION unset.
+
+3. Verify your setup:
+     "${BIN_DEST}" --check   (alias: doctor)
+   Already-running Zellij sessions must be restarted to load an updated .wasm
+   binary or new plugins {} alias. On first launch, press 'y' once to grant
+   plugin permissions.
+
 Notes:
-- Layout-independent setup (Zellij 0.45+ / 0.46+): define a plugins {} alias and load_plugins
-  in ~/.config/zellij/config.kdl so you do not need a custom layout:
-
-    plugins {
-        yamcp location="file:${WASM_DEST}" {
-            pipe_name "yamcp"
-            popup_mode "on_request_auto_hide"
-            // notify "bell"
-        }
-    }
-    load_plugins {
-        yamcp
-    }
-
-  Then set "ZELLIJ_PLUGIN_URL": "yamcp" in mcp_config.json (omit ZELLIJ_PLUGIN_CONFIGURATION).
-- Verify your setup anytime with: "${BIN_DEST}" --check (alias: doctor)
 - Omit ZELLIJ_SESSION to let the agent discover sessions dynamically via 'list_sessions'
   and target any session using the optional 'session' parameter. When multiple sessions exist,
   set ZELLIJ_APPROVAL_SESSION, pass 'session' to 'list_sessions', or name your primary session 'main'.
