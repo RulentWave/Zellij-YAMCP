@@ -180,44 +180,62 @@ class RustMcpClient:
 class ZellijLiveTestSession:
     """Manages an isolated Zellij session attached to a background PTY."""
 
-    def __init__(self, wasm_path: Path, layout_path: Path) -> None:
+    def __init__(
+        self,
+        wasm_path: Path,
+        layout_path: Path | None,
+        *,
+        session: str | None = None,
+        config_kdl: str | None = None,
+        runtime_dir: Path | None = None,
+        data_dir: Path | None = None,
+        cache_dir: Path | None = None,
+    ) -> None:
         self.wasm_path = wasm_path
         self.layout_path = layout_path
-        self.session = f"ai-test-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        self.session = session or f"ai-test-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.master_fd: int | None = None
         self.proc: subprocess.Popen[bytes] | None = None
         self._drain_stop = threading.Event()
         self._drain_thread: threading.Thread | None = None
+        self._stopped = False
         self._pty_lock = threading.Lock()
         self._pty_log = bytearray()
         self._tmpdir = Path(tempfile.mkdtemp(prefix=f"{self.session}-"))
         self.config_dir = self._tmpdir / "config"
         self.config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.data_dir = self._tmpdir / "data"
+        self.data_dir = data_dir or (self._tmpdir / "data")
         self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.runtime_dir = self._tmpdir / "runtime"
+        self.runtime_dir = runtime_dir or (self._tmpdir / "runtime")
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.cache_dir = self._tmpdir / "cache"
+        self.cache_dir = cache_dir or (self._tmpdir / "cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.temp_layout = self._tmpdir / "layout.kdl"
-        raw_layout = self.layout_path.read_text(encoding="utf-8")
-        rendered_layout, replaced = re.subn(
-            r'plugin\s+location="file:[^"]+"',
-            f'plugin location="file:{self.wasm_path}"',
-            raw_layout,
-            count=1,
-        )
-        assert replaced == 1, f"Expected plugin location=\"file:...\" in {self.layout_path}"
-        self.temp_layout.write_text(rendered_layout, encoding="utf-8")
+        base_cfg = "show_startup_tips false\nshow_release_notes false\n"
+        if config_kdl is not None:
+            base_cfg += "\n" + config_kdl.strip() + "\n"
+        (self.config_dir / "config.kdl").write_text(base_cfg, encoding="utf-8")
+        self.temp_layout: Path | None = None
+        if self.layout_path is not None:
+            self.temp_layout = self._tmpdir / "layout.kdl"
+            raw_layout = self.layout_path.read_text(encoding="utf-8")
+            rendered_layout, replaced = re.subn(
+                r'plugin\s+location="file:[^"]+"',
+                f'plugin location="file:{self.wasm_path}"',
+                raw_layout,
+                count=1,
+            )
+            assert replaced == 1, f"Expected plugin location=\"file:...\" in {self.layout_path}"
+            self.temp_layout.write_text(rendered_layout, encoding="utf-8")
         self.env: dict[str, str] = {}
 
     def _drain_pty(self) -> None:
-        assert self.master_fd is not None
+        master_fd = self.master_fd
+        assert master_fd is not None
         while not self._drain_stop.is_set():
             try:
-                r, _, _ = select.select([self.master_fd], [], [], 0.05)
+                r, _, _ = select.select([master_fd], [], [], 0.05)
                 if r:
-                    data = os.read(self.master_fd, 8192)
+                    data = os.read(master_fd, 8192)
                     if not data:
                         break
                     with self._pty_lock:
@@ -262,9 +280,9 @@ class ZellijLiveTestSession:
             str(self.data_dir),
             "--session",
             self.session,
-            "--new-session-with-layout",
-            str(self.temp_layout),
         ]
+        if self.temp_layout is not None:
+            cmd.extend(["--new-session-with-layout", str(self.temp_layout)])
         self.proc = subprocess.Popen(
             cmd,
             stdin=slave_fd,
@@ -285,7 +303,9 @@ class ZellijLiveTestSession:
                 desc="Zellij session panes to initialize",
             )
         except Exception as exc:
-            raise AssertionError(f"{exc}\nPTY output:\n{self.pty_text()[-1500:]}") from exc
+            tail = self.pty_text()[-1500:]
+            self.stop()
+            raise AssertionError(f"{exc}\nPTY output:\n{tail}") from exc
 
     def run_cli(
         self,
@@ -340,12 +360,17 @@ class ZellijLiveTestSession:
     def grant_permissions_if_prompted(self) -> str:
         plugin_pane_id = self.find_plugin_pane_id()
         granted_sent = False
+        welcome_dismissed = False
 
         def _ready_or_grant() -> bool:
-            nonlocal granted_sent
+            nonlocal granted_sent, welcome_dismissed
             text = self.pty_text()
             if "READY" in text and "AI Approval Gate" in text:
                 return True
+            if not welcome_dismissed and "Welcome to Zellij" in text:
+                self.send_raw(b"\x1b")
+                welcome_dismissed = True
+                return False
             if not granted_sent and "asks permission" in text:
                 self.focus_plugin_pane()
                 self.send_raw(b"y")
@@ -365,7 +390,23 @@ class ZellijLiveTestSession:
             ) from exc
         return plugin_pane_id
 
+    def wait_for_tab_focus(self, tab_position: int, timeout: float = 5.0) -> None:
+        _wait_until(
+            lambda: any(
+                p.get("tab_position") == tab_position and p.get("is_focused")
+                for p in self.list_panes()
+            ),
+            timeout=timeout,
+            desc=f"focus to move to tab_position={tab_position}",
+        )
+
     def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        proc, self.proc = self.proc, None
+        master_fd, self.master_fd = self.master_fd, None
+        drain_thread, self._drain_thread = self._drain_thread, None
         env = self.env or None
         try:
             subprocess.run(
@@ -388,18 +429,20 @@ class ZellijLiveTestSession:
             pass
 
         self._drain_stop.set()
-        if self.proc is not None:
+        if proc is not None:
             try:
-                self.proc.terminate()
-                self.proc.wait(timeout=3.0)
+                proc.terminate()
+                proc.wait(timeout=3.0)
             except Exception:
                 try:
-                    self.proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
-        if self.master_fd is not None:
+        if drain_thread is not None:
+            drain_thread.join(timeout=1.0)
+        if master_fd is not None:
             try:
-                os.close(self.master_fd)
+                os.close(master_fd)
             except OSError:
                 pass
         shutil.rmtree(self._tmpdir, ignore_errors=True)
@@ -1426,6 +1469,427 @@ class TestZellijLiveEndToEnd(unittest.TestCase):
             self.assertNotIn("payload", re_entry)
             if re_entry["outcome"] == "ok":
                 self.assertIn("byte_len", re_entry)
+
+
+_MCP_ENV_KEYS = (
+    "ZELLIJ_BIN",
+    "ZELLIJ_SESSION",
+    "ZELLIJ_APPROVAL_SESSION",
+    "ZELLIJ_PLUGIN_URL",
+    "ZELLIJ_PLUGIN_CONFIGURATION",
+    "ZELLIJ_PIPE_NAME",
+    "ZELLIJ_APPROVAL_TIMEOUT",
+    "ZELLIJ_READ_APPROVAL",
+    "ZELLIJ_ALLOW_WITHOUT_ELICITATION",
+    "ZELLIJ_ACTION_READ_DELAY_MS",
+    "ZELLIJ_YAMCP_LOG",
+)
+
+
+def _clean_mcp_env(base_env: dict[str, str], **overrides: str) -> dict[str, str]:
+    env = base_env.copy()
+    for key in _MCP_ENV_KEYS:
+        env.pop(key, None)
+    env.update(overrides)
+    return env
+
+
+def _zellij_version() -> tuple[int, int, int]:
+    proc = subprocess.run(["zellij", "--version"], capture_output=True, text=True, check=True)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout)
+    if not m:
+        raise AssertionError(f"Could not parse zellij version from: {proc.stdout!r}")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+@unittest.skipUnless(
+    shutil.which("zellij") is not None and WASM_PATH.exists() and MCP_BIN_PATH.exists(),
+    "Requires zellij binary, built zellij-yamcp.wasm, and built zellij-yamcp-mcp",
+)
+class TestLoadPluginsMultiSessionAndDoctorLive(unittest.TestCase):
+    def _find_yamcp_panes(self, sess: ZellijLiveTestSession) -> list[dict[str, Any]]:
+        return [
+            p
+            for p in sess.list_panes()
+            if p.get("is_plugin")
+            and (
+                (p.get("plugin_url") or "") == "yamcp"
+                or "zellij-yamcp" in (p.get("plugin_url") or "").lower()
+            )
+        ]
+
+    def _wait_for_popup_ready(
+        self, sess: ZellijLiveTestSession, expected_text: str, timeout: float = 8.0
+    ) -> dict[str, Any]:
+        def _ready() -> dict[str, Any] | None:
+            panes = self._find_yamcp_panes(sess)
+            focused = [p for p in panes if not p.get("is_suppressed") and p.get("is_focused")]
+            if focused and expected_text in sess.pty_text():
+                return focused[0]
+            return None
+
+        return _wait_until(
+            _ready,
+            timeout=timeout,
+            desc=f"approval popup to surface, focus, and render {expected_text!r}",
+        )
+
+    def _dismiss_welcome_and_grant(self, sess: ZellijLiveTestSession) -> None:
+        _wait_until(
+            lambda: len(self._find_yamcp_panes(sess)) >= 1,
+            timeout=10.0,
+            desc="yamcp plugin pane to load under load_plugins",
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            panes = sess.list_panes()
+            floating_other = [
+                p
+                for p in panes
+                if p.get("is_plugin")
+                and p.get("is_floating")
+                and not p.get("is_suppressed")
+                and (p.get("plugin_url") or "") not in ("yamcp",)
+                and "zellij-yamcp" not in (p.get("plugin_url") or "").lower()
+            ]
+            if floating_other:
+                sess.run_cli("action", "focus-pane-id", f"plugin_{floating_other[0]['id']}")
+                sess.send_raw(b"\x1b")
+                time.sleep(0.2)
+                continue
+
+            yamcp = self._find_yamcp_panes(sess)
+            unsuppressed = [p for p in yamcp if not p.get("is_suppressed")]
+            if yamcp and not unsuppressed:
+                return
+            for p in unsuppressed:
+                sess.run_cli("action", "focus-pane-id", f"plugin_{p['id']}")
+                time.sleep(0.05)
+                sess.send_raw(b"y")
+            time.sleep(0.25)
+
+    def _wait_for_pong(self, sess: ZellijLiveTestSession, env: dict[str, str], timeout: float = 12.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        last_err = ""
+        while time.monotonic() < deadline:
+            try:
+                proc = subprocess.run(
+                    [
+                        "zellij",
+                        "--session",
+                        sess.session,
+                        "pipe",
+                        "--name",
+                        "yamcp",
+                        "--plugin",
+                        "yamcp",
+                    ],
+                    input='{"kind":"ping","id":"wait-ping"}\n',
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=3.0,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    try:
+                        data = json.loads(proc.stdout.strip().splitlines()[-1])
+                        if data.get("status") == "pong":
+                            return data
+                        last_err = str(data)
+                    except json.JSONDecodeError:
+                        last_err = proc.stdout.strip()
+                else:
+                    last_err = f"rc={proc.returncode} stderr={proc.stderr.strip()}"
+            except subprocess.TimeoutExpired:
+                last_err = "zellij pipe timed out"
+            unsuppressed = [p for p in self._find_yamcp_panes(sess) if not p.get("is_suppressed")]
+            for p in unsuppressed:
+                sess.run_cli("action", "focus-pane-id", f"plugin_{p['id']}")
+                time.sleep(0.05)
+                sess.send_raw(b"y")
+            time.sleep(0.2)
+        raise AssertionError(
+            f"Timed out waiting for plugin ping pong: {last_err}; panes={self._find_yamcp_panes(sess)}"
+        )
+
+    def test_load_plugins_alias_popup_auto_hide_tabs_and_doctor(self) -> None:
+        config_kdl = f'''
+plugins {{
+    yamcp location="file:{WASM_PATH}" {{
+        pipe_name "yamcp"
+        popup_mode "on_request_auto_hide"
+        notify "bell"
+    }}
+}}
+load_plugins {{
+    yamcp
+}}
+'''
+        zj_ver = _zellij_version()
+        sess = ZellijLiveTestSession(WASM_PATH, None, config_kdl=config_kdl)
+        try:
+            sess.start()
+            self._dismiss_welcome_and_grant(sess)
+            pong = self._wait_for_pong(sess, sess.env)
+            self.assertEqual(pong["pipe_name"], "yamcp")
+            self.assertEqual(pong["popup_mode"], "on_request_auto_hide")
+            self.assertEqual(pong["notify_mode"], "bell")
+
+            yamcp_panes = self._find_yamcp_panes(sess)
+            self.assertEqual(len(yamcp_panes), 1, yamcp_panes)
+            self.assertTrue(yamcp_panes[0]["is_suppressed"], yamcp_panes[0])
+
+            # 1. Verify `zellij-yamcp-mcp --check` succeeds cleanly against alias + load_plugins
+            mcp_env = _clean_mcp_env(
+                sess.env,
+                ZELLIJ_BIN="zellij",
+                ZELLIJ_SESSION=sess.session,
+                ZELLIJ_PLUGIN_URL="yamcp",
+                ZELLIJ_PIPE_NAME="yamcp",
+                ZELLIJ_APPROVAL_TIMEOUT="15",
+                ZELLIJ_YAMCP_LOG="off",
+            )
+            chk = subprocess.run(
+                [str(MCP_BIN_PATH), "--check"],
+                capture_output=True,
+                text=True,
+                env=mcp_env,
+                timeout=10.0,
+            )
+            self.assertEqual(chk.returncode, 0, f"stdout={chk.stdout}\nstderr={chk.stderr}")
+            self.assertIn("[OK] zellij_version", chk.stdout)
+            self.assertIn("[OK] sessions", chk.stdout)
+            self.assertIn("[OK] plugin_target", chk.stdout)
+            self.assertIn("[OK] pipe_probe", chk.stdout)
+
+            # 2. Verify `doctor` fails on missing WASM file
+            bad_env = mcp_env.copy()
+            bad_env["ZELLIJ_PLUGIN_URL"] = f"file:{sess._tmpdir}/does-not-exist.wasm"
+            bad_chk = subprocess.run(
+                [str(MCP_BIN_PATH), "doctor"],
+                capture_output=True,
+                text=True,
+                env=bad_env,
+                timeout=10.0,
+            )
+            self.assertNotEqual(bad_chk.returncode, 0, bad_chk.stdout)
+            self.assertIn("[FAIL] plugin_target", bad_chk.stdout)
+
+            # 3. send_command surfaces suppressed pane via show_self(true), accepts, and auto-hides!
+            client = RustMcpClient(MCP_BIN_PATH, mcp_env)
+            try:
+                shell_pane_id = sess.find_terminal_pane_id()
+                token = f"POPUP_{uuid.uuid4().hex[:6]}"
+                marker = sess._tmpdir / f"{token}.txt"
+                sess.clear_pty_log()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(
+                        client.call_tool,
+                        "send_command",
+                        {"pane_id": shell_pane_id, "command": f"echo {token} > {marker}"},
+                    )
+                    surfaced = self._wait_for_popup_ready(sess, token)
+                    self.assertEqual(len(self._find_yamcp_panes(sess)), 1)
+                    self.assertTrue(surfaced["is_floating"], surfaced)
+                    sess.send_raw(b"y")
+                    res = fut.result(timeout=10.0)
+                self.assertFalse(res["isError"], res)
+                _wait_until(
+                    lambda: marker.exists() and token in marker.read_text(encoding="utf-8"),
+                    timeout=5.0,
+                    desc="popup-approved command to execute",
+                )
+                _wait_until(
+                    lambda: all(
+                        p["is_suppressed"] for p in self._find_yamcp_panes(sess)
+                    ),
+                    timeout=5.0,
+                    desc="popup pane to auto-hide after queue empties",
+                )
+
+                # 4. Edge case: user switches to Tab 2; show_self(true) surfaces pane and hides cleanly
+                sess.run_cli("action", "new-tab", "--name", "tab2", check=True)
+                sess.wait_for_tab_focus(1)
+                tab2_token = f"TAB2_{uuid.uuid4().hex[:6]}"
+                sess.clear_pty_log()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut2 = pool.submit(
+                        client.call_tool,
+                        "send_command",
+                        {"pane_id": shell_pane_id, "command": f"echo {tab2_token}"},
+                    )
+                    tab2_surfaced = self._wait_for_popup_ready(sess, tab2_token)
+                    self.assertEqual(len(self._find_yamcp_panes(sess)), 1)
+                    self.assertTrue(tab2_surfaced.get("is_floating"), tab2_surfaced)
+                    if zj_ver >= (0, 46, 0):
+                        # On Zellij 0.46.2, show_self(true) switches focus back to the plugin's owning tab (Tab #1).
+                        self.assertEqual(tab2_surfaced.get("tab_position"), 0, tab2_surfaced)
+                    sess.send_raw(b"n")
+                    res2 = fut2.result(timeout=10.0)
+                self.assertFalse(res2["isError"], res2)
+                self.assertEqual(
+                    json.loads(res2["content"][0]["text"])["decision"]["status"],
+                    "rejected",
+                )
+                _wait_until(
+                    lambda: all(
+                        p["is_suppressed"] for p in self._find_yamcp_panes(sess)
+                    ),
+                    timeout=5.0,
+                    desc="popup pane to auto-hide after Tab 2 reject",
+                )
+
+                # 5. Edge case: closing Tab 1 (which hosted the suppressed load_plugins pane).
+                sess.run_cli("action", "go-to-tab", "1", check=True)
+                sess.wait_for_tab_focus(0)
+                sess.run_cli("action", "close-tab", check=True)
+                _wait_until(
+                    lambda: len({p.get("tab_position") for p in sess.list_panes()}) == 1,
+                    timeout=5.0,
+                    desc="Tab 1 to close leaving only Tab 2",
+                )
+                remaining_after_tab1_close = self._find_yamcp_panes(sess)
+                if zj_ver >= (0, 46, 0):
+                    # On Zellij 0.46.2, the suppressed plugin pane survives and remains reachable.
+                    self.assertEqual(len(remaining_after_tab1_close), 1, remaining_after_tab1_close)
+                    self.assertTrue(remaining_after_tab1_close[0]["is_suppressed"])
+                    pong_after = self._wait_for_pong(sess, sess.env)
+                    self.assertEqual(pong_after["status"], "pong")
+                    tab2_shell = sess.find_terminal_pane_id()
+                    after_token = f"AFTER_{uuid.uuid4().hex[:6]}"
+                    sess.clear_pty_log()
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        fut3 = pool.submit(
+                            client.call_tool,
+                            "send_command",
+                            {"pane_id": tab2_shell, "command": f"echo {after_token}"},
+                        )
+                        self._wait_for_popup_ready(sess, after_token)
+                        sess.send_raw(b"n")
+                        res3 = fut3.result(timeout=10.0)
+                    self.assertFalse(res3["isError"], res3)
+                    self.assertEqual(
+                        json.loads(res3["content"][0]["text"])["decision"]["status"],
+                        "rejected",
+                    )
+                else:
+                    self.assertIn(len(remaining_after_tab1_close), (0, 1))
+            finally:
+                client.close()
+        finally:
+            sess.stop()
+
+    def test_multi_session_redaction_explicit_approval_session_and_main_fallback(self) -> None:
+        shared_tmp = Path(tempfile.mkdtemp(prefix="yamcp-multi-"))
+        rt = shared_tmp / "runtime"
+        data = shared_tmp / "data"
+        cache = shared_tmp / "cache"
+        for d in (rt, data, cache):
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        config_kdl = f'''
+plugins {{
+    yamcp location="file:{WASM_PATH}" {{
+        pipe_name "yamcp"
+        popup_mode "on_request_auto_hide"
+    }}
+}}
+load_plugins {{
+    yamcp
+}}
+'''
+        s1_name = f"alpha-{uuid.uuid4().hex[:6]}"
+        s2_name = f"beta-{uuid.uuid4().hex[:6]}"
+        s1 = ZellijLiveTestSession(
+            WASM_PATH, None, session=s1_name, config_kdl=config_kdl, runtime_dir=rt, data_dir=data, cache_dir=cache
+        )
+        s2 = ZellijLiveTestSession(
+            WASM_PATH, None, session=s2_name, config_kdl=config_kdl, runtime_dir=rt, data_dir=data, cache_dir=cache
+        )
+        s_main: ZellijLiveTestSession | None = None
+        try:
+            s1.start()
+            s2.start()
+            self._dismiss_welcome_and_grant(s1)
+            self._dismiss_welcome_and_grant(s2)
+            self._wait_for_pong(s1, s1.env)
+            self._wait_for_pong(s2, s2.env)
+
+            env_unset = _clean_mcp_env(
+                s1.env,
+                ZELLIJ_BIN="zellij",
+                ZELLIJ_PLUGIN_URL="yamcp",
+                ZELLIJ_PIPE_NAME="yamcp",
+                ZELLIJ_APPROVAL_TIMEOUT="15",
+                ZELLIJ_READ_APPROVAL="zellij",
+                ZELLIJ_YAMCP_LOG="off",
+            )
+
+            # 1. No ZELLIJ_SESSION, no ZELLIJ_APPROVAL_SESSION, no "main": redacted error!
+            c_unset = RustMcpClient(MCP_BIN_PATH, env_unset)
+            try:
+                err = c_unset.call_tool("list_sessions", {})
+                self.assertTrue(err["isError"], err)
+                err_text = err["content"][0]["text"]
+                self.assertIn("ZELLIJ_APPROVAL_SESSION", err_text)
+                self.assertNotIn(s1_name, err_text, f"Leaked session name: {err_text}")
+                self.assertNotIn(s2_name, err_text, f"Leaked session name: {err_text}")
+
+                # 2. Explicit `session` arg on list_sessions routes approval cleanly!
+                s1.clear_pty_log()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(c_unset.call_tool, "list_sessions", {"session": s1_name})
+                    self._wait_for_popup_ready(s1, "read_only (list_sessions)")
+                    s1.send_raw(b"y")
+                    ok_res = fut.result(timeout=10.0)
+                self.assertFalse(ok_res["isError"], ok_res)
+                names = {s["name"] for s in json.loads(ok_res["content"][0]["text"])}
+                self.assertTrue({s1_name, s2_name} <= names, names)
+            finally:
+                c_unset.close()
+
+            # 3. ZELLIJ_APPROVAL_SESSION routes list_sessions with `{}` cleanly!
+            env_appr = env_unset.copy()
+            env_appr["ZELLIJ_APPROVAL_SESSION"] = s2_name
+            c_appr = RustMcpClient(MCP_BIN_PATH, env_appr)
+            try:
+                s2.clear_pty_log()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(c_appr.call_tool, "list_sessions", {})
+                    self._wait_for_popup_ready(s2, "read_only (list_sessions)")
+                    s2.send_raw(b"y")
+                    ok_res = fut.result(timeout=10.0)
+                self.assertFalse(ok_res["isError"], ok_res)
+            finally:
+                c_appr.close()
+
+            # 4. Adding an active "main" session lets unset list_sessions({}) auto-route to "main"!
+            s_main = ZellijLiveTestSession(
+                WASM_PATH, None, session="main", config_kdl=config_kdl, runtime_dir=rt, data_dir=data, cache_dir=cache
+            )
+            s_main.start()
+            self._dismiss_welcome_and_grant(s_main)
+            self._wait_for_pong(s_main, s_main.env)
+
+            c_main = RustMcpClient(MCP_BIN_PATH, env_unset)
+            try:
+                s_main.clear_pty_log()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(c_main.call_tool, "list_sessions", {})
+                    self._wait_for_popup_ready(s_main, "read_only (list_sessions)")
+                    s_main.send_raw(b"y")
+                    main_res = fut.result(timeout=10.0)
+                self.assertFalse(main_res["isError"], main_res)
+                names = {s["name"] for s in json.loads(main_res["content"][0]["text"])}
+                self.assertTrue({"main", s1_name, s2_name} <= names, names)
+            finally:
+                c_main.close()
+        finally:
+            if s_main is not None:
+                s_main.stop()
+            s1.stop()
+            s2.stop()
+            shutil.rmtree(shared_tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

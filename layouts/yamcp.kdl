@@ -32,6 +32,10 @@ layout {
                     pipe_name "yamcp"
                     // Optional: start with auto-approve enabled ("true", "1", or "yes")
                     // auto_approve "true"
+                    // Optional: on-demand popup for hidden/suppressed panes ("disabled" | "on_request" | "on_request_auto_hide")
+                    // popup_mode "disabled"
+                    // Optional: terminal bell on queued manual review ("off" | "bell")
+                    // notify "off"
                 }
             }
         }

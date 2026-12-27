@@ -56,6 +56,10 @@ pub const MAX_POST_ACTION_DELAY_MS: u64 = 5_000;
 /// after that delay; unset/blank defaults to `250`).
 pub const POST_ACTION_DELAY_ENV: &str = "ZELLIJ_ACTION_READ_DELAY_MS";
 
+/// Environment variable specifying which Zellij session hosts the approval
+/// gate plugin for `list_sessions` when `ZELLIJ_SESSION` is unset.
+pub const APPROVAL_SESSION_ENV: &str = "ZELLIJ_APPROVAL_SESSION";
+
 /// Typed validation and protocol errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -83,6 +87,9 @@ pub enum ProtocolError {
     InvalidReadApprovalMode(String),
     InvalidReadAction(String),
     InvalidCaptureDelay(String),
+    InvalidPopupMode(String),
+    InvalidNotifyMode(String),
+    UnexpectedControlRequest(&'static str),
 }
 
 impl fmt::Display for ProtocolError {
@@ -131,6 +138,20 @@ impl fmt::Display for ProtocolError {
                 f,
                 "Invalid post-action capture delay '{}'. Expected an integer in 0..={MAX_POST_ACTION_DELAY_MS} (0 disables post-action screen capture).",
                 SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
+            ),
+            Self::InvalidPopupMode(raw) => write!(
+                f,
+                "Invalid popup_mode '{}'. Expected 'disabled', 'on_request', or 'on_request_auto_hide'.",
+                SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
+            ),
+            Self::InvalidNotifyMode(raw) => write!(
+                f,
+                "Invalid notify mode '{}'. Expected 'off' or 'bell'.",
+                SanitizedText::from_untrusted_bounded(raw, MAX_ERROR_SNIPPET_CHARS)
+            ),
+            Self::UnexpectedControlRequest(kind) => write!(
+                f,
+                "Control request '{kind}' cannot be converted into an approval request."
             ),
         }
     }
@@ -187,6 +208,14 @@ impl TerminalPaneId {
 impl fmt::Display for TerminalPaneId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "terminal_{}", self.0)
+    }
+}
+
+impl std::str::FromStr for TerminalPaneId {
+    type Err = ProtocolError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
     }
 }
 
@@ -456,6 +485,90 @@ impl fmt::Display for ReadApprovalMode {
     }
 }
 
+/// Controls whether the approval plugin surfaces itself as a floating pane on
+/// incoming manual-review requests and auto-hides once the queue empties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PopupMode {
+    #[default]
+    Disabled,
+    OnRequest,
+    OnRequestAutoHide,
+}
+
+impl PopupMode {
+    pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" | "false" | "none" => Ok(Self::Disabled),
+            "on_request" | "on-request" | "show" => Ok(Self::OnRequest),
+            "on_request_auto_hide" | "on-request-auto-hide" | "auto_hide" | "auto-hide" => {
+                Ok(Self::OnRequestAutoHide)
+            }
+            _ => Err(ProtocolError::InvalidPopupMode(raw.to_string())),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::OnRequest => "on_request",
+            Self::OnRequestAutoHide => "on_request_auto_hide",
+        }
+    }
+
+    pub const fn shows_on_request(self) -> bool {
+        matches!(self, Self::OnRequest | Self::OnRequestAutoHide)
+    }
+
+    pub const fn auto_hides_when_empty(self) -> bool {
+        matches!(self, Self::OnRequestAutoHide)
+    }
+
+    pub const fn allows_manual_hide(self) -> bool {
+        matches!(self, Self::OnRequest | Self::OnRequestAutoHide)
+    }
+}
+
+impl fmt::Display for PopupMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Controls whether the plugin emits a notification when a request enters manual review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotifyMode {
+    #[default]
+    Off,
+    Bell,
+}
+
+impl NotifyMode {
+    pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "disabled" | "0" | "no" => Ok(Self::Off),
+            "bell" | "true" | "1" | "yes" => Ok(Self::Bell),
+            _ => Err(ProtocolError::InvalidNotifyMode(raw.to_string())),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Bell => "bell",
+        }
+    }
+
+    pub const fn rings_bell(self) -> bool {
+        matches!(self, Self::Bell)
+    }
+}
+
+impl fmt::Display for NotifyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Scope of terminal buffer returned by `read_pane`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadScope {
@@ -576,6 +689,60 @@ impl CliArgValue {
 impl fmt::Display for CliArgValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Validated target passed to `zellij pipe --plugin <target>`.
+///
+/// Distinguishes explicit plugin URLs (`file:...`, `http:...`, `https:...`, `zellij:...`)
+/// from bare `plugins {}` aliases (e.g. `yamcp`) defined in Zellij's `config.kdl`.
+/// On Zellij `0.46.2`, omitting `--plugin-configuration` for bare aliases avoids
+/// spawning a duplicate floating instance when the alias block defines extra options.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PluginTarget {
+    Url(CliArgValue),
+    Alias(CliArgValue),
+}
+
+impl PluginTarget {
+    pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
+        let val = CliArgValue::parse("ZELLIJ_PLUGIN_URL", raw)?;
+        Ok(Self::from_cli_arg(val))
+    }
+
+    pub fn from_cli_arg(val: CliArgValue) -> Self {
+        let lower = val.as_str().to_ascii_lowercase();
+        if lower.starts_with("file:")
+            || lower.starts_with("http:")
+            || lower.starts_with("https:")
+            || lower.starts_with("zellij:")
+        {
+            Self::Url(val)
+        } else {
+            Self::Alias(val)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Url(v) | Self::Alias(v) => v.as_str(),
+        }
+    }
+
+    pub fn as_cli_arg(&self) -> &CliArgValue {
+        match self {
+            Self::Url(v) | Self::Alias(v) => v,
+        }
+    }
+
+    pub const fn is_alias(&self) -> bool {
+        matches!(self, Self::Alias(_))
+    }
+}
+
+impl fmt::Display for PluginTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -745,6 +912,14 @@ impl RequestId {
 impl fmt::Display for RequestId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for RequestId {
+    type Err = ProtocolError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
     }
 }
 
@@ -1258,14 +1433,34 @@ pub struct WireReadRequest {
     pub timeout_secs: Option<f64>,
 }
 
+/// Untrusted JSON wire DTO for health-check ping requests (`kind: "ping"`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WirePingRequest {
+    pub id: String,
+}
+
+/// Health-check response emitted by the plugin in reply to `WireApprovalRequest::Ping`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PingResponse {
+    pub status: String,
+    pub id: String,
+    pub pipe_name: String,
+    pub permission_status: String,
+    pub popup_mode: String,
+    pub notify_mode: String,
+    pub approval_mode: String,
+    pub version: String,
+}
+
 /// Untrusted JSON wire DTO sent from the MCP server to the Zellij plugin over `zellij pipe`.
 ///
 /// Write requests omit `"kind"` (or set `"kind": "write"`) for full wire backward
-/// compatibility; read requests set `"kind": "read"`.
+/// compatibility; read requests set `"kind": "read"`; health-check pings set `"kind": "ping"`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireApprovalRequest {
     Write(WireWriteRequest),
     Read(WireReadRequest),
+    Ping(WirePingRequest),
 }
 
 impl WireApprovalRequest {
@@ -1273,6 +1468,7 @@ impl WireApprovalRequest {
         match self {
             Self::Write(w) => &w.id,
             Self::Read(r) => &r.id,
+            Self::Ping(p) => &p.id,
         }
     }
 
@@ -1280,6 +1476,7 @@ impl WireApprovalRequest {
         match self {
             Self::Write(w) => &w.pane_id,
             Self::Read(r) => r.pane_id.as_deref().unwrap_or(""),
+            Self::Ping(_) => "",
         }
     }
 
@@ -1287,13 +1484,17 @@ impl WireApprovalRequest {
         match self {
             Self::Write(w) => &w.text,
             Self::Read(r) => &r.action,
+            Self::Ping(_) => "ping",
         }
     }
 
+    /// Category for queued approval requests (`Ping` is a non-mutating control
+    /// frame short-circuited in `PluginState::handle_incoming_pipe` before queueing
+    /// or history recording).
     pub const fn category(&self) -> RequestCategory {
         match self {
             Self::Write(_) => RequestCategory::Write,
-            Self::Read(_) => RequestCategory::Read,
+            Self::Read(_) | Self::Ping(_) => RequestCategory::Read,
         }
     }
 }
@@ -1312,6 +1513,19 @@ impl Serialize for WireApprovalRequest {
                 TaggedRead {
                     kind: "read",
                     inner: r,
+                }
+                .serialize(serializer)
+            }
+            Self::Ping(p) => {
+                #[derive(Serialize)]
+                struct TaggedPing<'a> {
+                    kind: &'static str,
+                    #[serde(flatten)]
+                    inner: &'a WirePingRequest,
+                }
+                TaggedPing {
+                    kind: "ping",
+                    inner: p,
                 }
                 .serialize(serializer)
             }
@@ -1337,12 +1551,17 @@ impl<'de> Deserialize<'de> for WireApprovalRequest {
                     .map(Self::Read)
                     .map_err(serde::de::Error::custom)
             }
+            Some(serde_json::Value::String(s)) if s == "ping" => {
+                serde_json::from_value::<WirePingRequest>(value)
+                    .map(Self::Ping)
+                    .map_err(serde::de::Error::custom)
+            }
             Some(serde_json::Value::String(other)) => Err(serde::de::Error::custom(format!(
-                "Unknown request kind '{}'; expected 'write' or 'read'.",
-                SanitizedText::from_untrusted(other)
+                "Unknown request kind '{}'; expected 'write', 'read', or 'ping'.",
+                SanitizedText::from_untrusted_bounded(other, MAX_ERROR_SNIPPET_CHARS)
             ))),
             Some(_) => Err(serde::de::Error::custom(
-                "Invalid 'kind' field; expected string 'write' or 'read'.",
+                "Invalid 'kind' field; expected string 'write', 'read', or 'ping'.",
             )),
         }
     }
@@ -1493,6 +1712,7 @@ impl ValidatedApprovalRequest {
                     expires_at_epoch_ms,
                 })
             }
+            WireApprovalRequest::Ping(_) => Err(ProtocolError::UnexpectedControlRequest("ping")),
         }
     }
 
@@ -2983,6 +3203,9 @@ mod tests {
             ProtocolError::InvalidReadApprovalMode("bogus".into()),
             ProtocolError::InvalidReadAction("bogus".into()),
             ProtocolError::InvalidCaptureDelay("9999".into()),
+            ProtocolError::InvalidPopupMode("bogus".into()),
+            ProtocolError::InvalidNotifyMode("bogus".into()),
+            ProtocolError::UnexpectedControlRequest("ping"),
         ];
         for e in errs {
             assert!(!e.to_string().is_empty());
@@ -3141,5 +3364,168 @@ mod tests {
         assert!(CliArgValue::parse("ZELLIJ_PLUGIN_URL", "file:/C:/a\u{202E}b.wasm").is_err());
         assert!(CliArgValue::parse("ZELLIJ_PLUGIN_URL", "file:/C:/a\nb.wasm").is_err());
         assert!(CliArgValue::parse("ZELLIJ_BIN", "-zellij.exe").is_err());
+    }
+
+    #[test]
+    fn popup_mode_notify_mode_plugin_target_ping_and_from_str_mcdc() {
+        // PopupMode parsing & predicates (exhaustive across all variants)
+        for (raw, expected) in [
+            ("disabled", PopupMode::Disabled),
+            (" OFF ", PopupMode::Disabled),
+            ("false", PopupMode::Disabled),
+            ("none", PopupMode::Disabled),
+            ("on_request", PopupMode::OnRequest),
+            ("ON-REQUEST", PopupMode::OnRequest),
+            ("show", PopupMode::OnRequest),
+            ("on_request_auto_hide", PopupMode::OnRequestAutoHide),
+            ("on-request-auto-hide", PopupMode::OnRequestAutoHide),
+            ("auto_hide", PopupMode::OnRequestAutoHide),
+            ("AUTO-HIDE", PopupMode::OnRequestAutoHide),
+        ] {
+            assert_eq!(PopupMode::parse(raw).unwrap(), expected, "raw={raw}");
+        }
+        assert_eq!(PopupMode::Disabled.as_str(), "disabled");
+        assert_eq!(PopupMode::OnRequest.to_string(), "on_request");
+        assert_eq!(
+            PopupMode::OnRequestAutoHide.to_string(),
+            "on_request_auto_hide"
+        );
+        assert!(!PopupMode::Disabled.shows_on_request());
+        assert!(PopupMode::OnRequest.shows_on_request());
+        assert!(PopupMode::OnRequestAutoHide.shows_on_request());
+        assert!(!PopupMode::Disabled.auto_hides_when_empty());
+        assert!(!PopupMode::OnRequest.auto_hides_when_empty());
+        assert!(PopupMode::OnRequestAutoHide.auto_hides_when_empty());
+        assert!(!PopupMode::Disabled.allows_manual_hide());
+        assert!(PopupMode::OnRequest.allows_manual_hide());
+        assert!(PopupMode::OnRequestAutoHide.allows_manual_hide());
+        let bad_popup = PopupMode::parse("invalid\x1b[31m").unwrap_err();
+        assert!(bad_popup.to_string().contains("Invalid popup_mode"));
+        assert!(!bad_popup.to_string().contains('\x1b'));
+
+        // NotifyMode parsing & predicates
+        for (raw, expected) in [
+            ("off", NotifyMode::Off),
+            ("NONE", NotifyMode::Off),
+            ("false", NotifyMode::Off),
+            ("disabled", NotifyMode::Off),
+            ("0", NotifyMode::Off),
+            ("no", NotifyMode::Off),
+            ("bell", NotifyMode::Bell),
+            ("TRUE", NotifyMode::Bell),
+            ("1", NotifyMode::Bell),
+            ("yes", NotifyMode::Bell),
+        ] {
+            assert_eq!(NotifyMode::parse(raw).unwrap(), expected, "raw={raw}");
+        }
+        assert_eq!(NotifyMode::Off.to_string(), "off");
+        assert_eq!(NotifyMode::Bell.to_string(), "bell");
+        assert!(!NotifyMode::Off.rings_bell());
+        assert!(NotifyMode::Bell.rings_bell());
+        let bad_notify = NotifyMode::parse("toast\n").unwrap_err();
+        assert!(bad_notify.to_string().contains("Invalid notify mode"));
+        assert!(!bad_notify.to_string().contains('\n'));
+        let long_raw = format!("\u{202E}\x1b[31m{}", "x".repeat(MAX_ERROR_SNIPPET_CHARS + 20));
+        let long_popup = PopupMode::parse(&long_raw).unwrap_err().to_string();
+        assert!(
+            long_popup.contains("\\u{202E}")
+                && long_popup.contains("\\x1b")
+                && long_popup.contains("...")
+                && !long_popup.contains('\x1b')
+                && !long_popup.contains('\u{202E}')
+        );
+        assert!(long_popup.len() < 160, "unbounded popup error: {long_popup}");
+        let long_notify = NotifyMode::parse(&long_raw).unwrap_err().to_string();
+        assert!(
+            long_notify.contains("\\u{202E}")
+                && long_notify.contains("\\x1b")
+                && long_notify.contains("...")
+                && !long_notify.contains('\x1b')
+                && !long_notify.contains('\u{202E}')
+        );
+        assert!(long_notify.len() < 160, "unbounded notify error: {long_notify}");
+
+        // Unknown `kind` deserialization error must be bounded and sanitized
+        let long_kind_json = serde_json::json!({ "kind": long_raw, "id": "k1" }).to_string();
+        let kind_err = serde_json::from_str::<WireApprovalRequest>(&long_kind_json)
+            .unwrap_err()
+            .to_string();
+        assert!(kind_err.contains("Unknown request kind"));
+        assert!(
+            kind_err.contains("\\u{202E}")
+                && kind_err.contains("\\x1b")
+                && kind_err.contains("...")
+                && !kind_err.contains('\x1b')
+                && !kind_err.contains('\u{202E}')
+        );
+        assert!(kind_err.len() < 160, "unbounded kind error: {kind_err}");
+
+        // PluginTarget classification (all URL schemes case-insensitive vs bare/near-miss aliases)
+        for url in [
+            "file:/home/u/.config/zellij/plugins/zellij-yamcp.wasm",
+            "FILE:/C:/Users/u/zellij-yamcp.wasm",
+            "http://example.com/plugin.wasm",
+            "HTTPS://example.com/plugin.wasm",
+            "zellij:tab-bar",
+            "ZELLIJ:status-bar",
+        ] {
+            let t = PluginTarget::parse(url).unwrap();
+            assert!(!t.is_alias(), "expected URL for {url}");
+            assert_eq!(t.as_str(), url);
+            assert_eq!(t.to_string(), url);
+        }
+        for alias_raw in [
+            "yamcp",
+            "file",
+            "http",
+            "https",
+            "zellij",
+            "file_alias",
+            "https2:x",
+        ] {
+            let alias = PluginTarget::parse(alias_raw).unwrap();
+            assert!(alias.is_alias(), "expected Alias for {alias_raw}");
+            assert_eq!(alias.as_str(), alias_raw);
+            assert_eq!(alias.as_cli_arg().as_str(), alias_raw);
+        }
+        assert!(PluginTarget::parse("").is_err());
+        assert!(PluginTarget::parse("-bad").is_err());
+        assert!(PluginTarget::parse("bad\x00alias").is_err());
+
+        // WireApprovalRequest::Ping roundtrip, negative deser, & from_wire refusal
+        assert!(serde_json::from_str::<WireApprovalRequest>(r#"{"kind":"ping"}"#).is_err());
+        assert!(serde_json::from_str::<WireApprovalRequest>(r#"{"kind":"ping","id":123}"#).is_err());
+        let ping_json = r#"{"kind":"ping","id":"doctor-ping"}"#;
+        let wire: WireApprovalRequest = serde_json::from_str(ping_json).unwrap();
+        assert_eq!(wire.id(), "doctor-ping");
+        assert_eq!(wire.pane_id_for_error(), "");
+        assert_eq!(wire.preview_for_error(), "ping");
+        assert_eq!(wire.category(), RequestCategory::Read);
+        assert_eq!(serde_json::to_string(&wire).unwrap(), ping_json);
+        let from_wire_err = ValidatedApprovalRequest::from_wire(wire, Some(1000)).unwrap_err();
+        assert_eq!(from_wire_err, ProtocolError::UnexpectedControlRequest("ping"));
+        assert!(from_wire_err.to_string().contains("cannot be converted"));
+
+        let pong = PingResponse {
+            status: "pong".to_string(),
+            id: "doctor-ping".to_string(),
+            pipe_name: "yamcp".to_string(),
+            permission_status: "granted".to_string(),
+            popup_mode: "on_request_auto_hide".to_string(),
+            notify_mode: "bell".to_string(),
+            approval_mode: "manual".to_string(),
+            version: "0.2.0".to_string(),
+        };
+        let pong_json = serde_json::to_string(&pong).unwrap();
+        assert_eq!(serde_json::from_str::<PingResponse>(&pong_json).unwrap(), pong);
+
+        // FromStr impls
+        let parsed_pane: TerminalPaneId = "terminal_42".parse().unwrap();
+        assert_eq!(parsed_pane.id(), 42);
+        assert!("plugin_1".parse::<TerminalPaneId>().is_err());
+
+        let parsed_id: RequestId = "req-abc".parse().unwrap();
+        assert_eq!(parsed_id.as_str(), "req-abc");
+        assert!("".parse::<RequestId>().is_err());
     }
 }

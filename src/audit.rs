@@ -414,6 +414,8 @@ pub struct AuditEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipe_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
@@ -864,6 +866,7 @@ mod tests {
             timestamp: format_utc_rfc3339(0),
             event: AuditEvent::ListSessions,
             session: None,
+            approval_session: None,
             pipe_name: None,
             request_id: None,
             pane_id: None,
@@ -1099,6 +1102,7 @@ mod tests {
             timestamp: format_utc_rfc3339(1_000),
             event: AuditEvent::SendCommand,
             session: Some("demo".into()),
+            approval_session: None,
             pipe_name: Some("yamcp".into()),
             request_id: Some("req-1".into()),
             pane_id: Some("terminal_1".into()),
@@ -1123,6 +1127,7 @@ mod tests {
             timestamp: format_utc_rfc3339(2_000),
             event: AuditEvent::ReadPane,
             session: Some("demo".into()),
+            approval_session: None,
             pipe_name: None,
             request_id: None,
             pane_id: Some("terminal_1".into()),
@@ -1214,6 +1219,7 @@ mod tests {
             timestamp: format_utc_rfc3339(1_000),
             event: AuditEvent::SendCommand,
             session: Some("demo".into()),
+            approval_session: None,
             pipe_name: Some("yamcp".into()),
             request_id: Some("req-1".into()),
             pane_id: Some("terminal_1".into()),

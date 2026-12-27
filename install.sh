@@ -77,6 +77,10 @@ layout {
                     pipe_name "yamcp"
                     // Optional: start with auto-approve enabled ("true", "1", or "yes")
                     // auto_approve "true"
+                    // Optional: on-demand popup for hidden/suppressed panes ("disabled" | "on_request" | "on_request_auto_hide")
+                    // popup_mode "disabled"
+                    // Optional: terminal bell on queued manual review ("off" | "bell")
+                    // notify "off"
                 }
             }
         }
@@ -118,9 +122,25 @@ Installation complete!
 }
 
 Notes:
+- Layout-independent setup (Zellij 0.45+ / 0.46+): define a plugins {} alias and load_plugins
+  in ~/.config/zellij/config.kdl so you do not need a custom layout:
+
+    plugins {
+        yamcp location="file:${WASM_DEST}" {
+            pipe_name "yamcp"
+            popup_mode "on_request_auto_hide"
+            // notify "bell"
+        }
+    }
+    load_plugins {
+        yamcp
+    }
+
+  Then set "ZELLIJ_PLUGIN_URL": "yamcp" in mcp_config.json (omit ZELLIJ_PLUGIN_CONFIGURATION).
+- Verify your setup anytime with: "${BIN_DEST}" --check (alias: doctor)
 - Omit ZELLIJ_SESSION to let the agent discover sessions dynamically via 'list_sessions'
-  and target any session using the optional 'session' parameter (or set ZELLIJ_SESSION
-  to pin a default session).
+  and target any session using the optional 'session' parameter. When multiple sessions exist,
+  set ZELLIJ_APPROVAL_SESSION, pass 'session' to 'list_sessions', or name your primary session 'main'.
 - Read-only tools ('list_sessions', 'list_panes', 'read_pane') default to in-terminal
   approval via the AI Approval Gate pane (ZELLIJ_READ_APPROVAL="zellij", with 's' to
   allow for the session). You can also set "elicitation" or "client".

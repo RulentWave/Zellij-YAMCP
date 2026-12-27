@@ -5,6 +5,23 @@ All notable changes to `zellij-yamcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **On-demand `load_plugins` popup (`popup_mode`)**: Extended `PluginHost` / `WasmHost` with `show_self(true)` and `hide_self()` (no extra permissions required) and added `PopupMode` (`disabled` | `on_request` | `on_request_auto_hide`) plus idle dismiss via `q` / `Esc`.
+- **Terminal bell alert (`notify`)**: Added `NotifyMode` (`off` | `bell`, default `off`) emitting BEL (`\x07`) inside `render()` when a request enters manual review.
+- **Zellij `plugins {}` alias support**: Added `PluginTarget` (`Url` vs `Alias`) and shared `build_pipe_args`; bare aliases (e.g. `ZELLIJ_PLUGIN_URL=yamcp`) omit auto-injected `--plugin-configuration` to prevent duplicate panes when alias blocks configure `popup_mode`/`notify`.
+- **Self-diagnostic CLI (`--check` / `doctor`)**: Added `src/doctor.rs` and `WireApprovalRequest::Ping` / `PingResponse` to verify Zellij version compatibility (`>= 0.44.0`), session routing, plugin file/symlink mismatches, audit log config, and a live pipe health probe.
+- **Multi-session `list_sessions` routing**: Added optional `session` parameter on `list_sessions`, `ZELLIJ_APPROVAL_SESSION` env var, and automatic fallback to an active `"main"` session when multiple sessions exist.
+
+### Fixed
+- Detected Zellij `0.46.x` exit-`0` ambiguous multi-session responses (diagnostic `stderr` across `pipe`, `list-panes`, `dump-screen`, and post-action captures, plus session-list `stdout` for structured `pipe`/`list-panes`) instead of returning raw ANSI session lists or leaking session names in JSON parse errors.
+- Redacted raw stdout from `Invalid JSON decision from approval plugin` error messages.
+- Implemented `std::str::FromStr` alongside `TryFrom<&str>` for `TerminalPaneId` and `RequestId` to satisfy Clippy `1.101`.
+
+### Changed
+- CI live E2E matrix now runs against both Zellij `0.45.1` and `0.46.2`.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

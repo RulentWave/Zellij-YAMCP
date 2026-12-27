@@ -10,8 +10,12 @@ env:
 
 jobs:
   test-and-build:
-    name: Test, Clippy, Release Builds & Live Zellij E2E
+    name: Test, Clippy, Release Builds & Live Zellij E2E (${{ matrix.zellij_version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        zellij_version: ["0.45.1", "0.46.2"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,13 +56,13 @@ jobs:
       - name: Validate install.sh syntax
         run: bash -n install.sh
 
-      - name: Install Zellij 0.45.1 for live end-to-end tests
+      - name: Install Zellij ${{ matrix.zellij_version }} for live end-to-end tests
         run: |
-          curl -fsSL https://github.com/zellij-org/zellij/releases/download/v0.45.1/zellij-x86_64-unknown-linux-musl.tar.gz \
+          curl -fsSL "https://github.com/zellij-org/zellij/releases/download/v${{ matrix.zellij_version }}/zellij-x86_64-unknown-linux-musl.tar.gz" \
             | tar -xz -C /usr/local/bin
           zellij --version
 
-      - name: Run live Zellij 0.45.1 integration tests
+      - name: Run live Zellij ${{ matrix.zellij_version }} integration tests
         run: python3 tests/test_zellij_live.py -v
 
   windows-check:

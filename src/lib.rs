@@ -5,6 +5,7 @@
 //! (`zellij-yamcp`) and the native MCP server (`zellij-yamcp-mcp`).
 
 pub mod audit;
+pub mod doctor;
 pub mod format;
 pub mod mcp;
 pub mod plugin;

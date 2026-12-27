@@ -14,8 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zellij_yamcp::audit::{
     resolve_audit_log_target, AuditEntry, AuditLogTarget, AuditSink, FileAuditSink, NoopAuditSink,
 };
+use zellij_yamcp::doctor::{run_doctor, CheckStatus, StdDoctorFs};
 use zellij_yamcp::mcp::{
     serve_stdio, CommandOutput, CommandSpec, McpConfig, RunnerError, ZellijMcpServer, ZellijRunner,
+    SERVER_NAME, SERVER_VERSION,
 };
 use zellij_yamcp::protocol::RequestId;
 
@@ -184,7 +186,82 @@ impl AuditSink for NativeAuditSink {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliMode {
+    ServeStdio,
+    Doctor,
+    Help,
+    Version,
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliMode, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    let Some(first) = iter.next() else {
+        return Ok(CliMode::ServeStdio);
+    };
+    if iter.next().is_some() {
+        return Err("Unexpected extra CLI arguments. Run with --help for usage.".to_string());
+    }
+    match first.as_ref() {
+        "--check" | "doctor" => Ok(CliMode::Doctor),
+        "-h" | "--help" => Ok(CliMode::Help),
+        "-V" | "--version" => Ok(CliMode::Version),
+        other => Err(format!(
+            "Unknown argument '{other}'. Run with --help for usage."
+        )),
+    }
+}
+
+fn print_usage() {
+    let _ = writeln!(
+        io::stdout(),
+        "{SERVER_NAME} {SERVER_VERSION}\n\nUsage:\n  {SERVER_NAME}            Start the MCP stdio JSON-RPC 2.0 server\n  {SERVER_NAME} --check    Run self-diagnostic checks (alias: doctor)\n  {SERVER_NAME} --version  Print version\n  {SERVER_NAME} --help     Show this help"
+    );
+}
+
 fn main() -> ExitCode {
+    let mode = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match mode {
+        CliMode::Help => {
+            print_usage();
+            return ExitCode::SUCCESS;
+        }
+        CliMode::Version => {
+            let _ = writeln!(io::stdout(), "{SERVER_NAME} {SERVER_VERSION}");
+            return ExitCode::SUCCESS;
+        }
+        CliMode::Doctor => {
+            let config = match McpConfig::from_lookup(|k| std::env::var(k).ok()) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    let _ = writeln!(io::stdout(), "[FAIL] config: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let report = run_doctor(&config, &SubprocessRunner, &StdDoctorFs, |k| {
+                std::env::var(k).ok()
+            });
+            let _ = write!(io::stdout(), "{}", report.format_human());
+            return if report.overall_status() == CheckStatus::Fail {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+        CliMode::ServeStdio => {}
+    }
+
     let config = match McpConfig::from_lookup(|k| std::env::var(k).ok()) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -192,6 +269,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if config.plugin_target().is_none() {
+        let _ = writeln!(
+            io::stderr(),
+            "Hint: ZELLIJ_PLUGIN_URL is unset; zellij-yamcp-mcp will broadcast pipes to all running plugins. Define a `plugins {{ yamcp location=\"file:...\" }}` alias in Zellij config.kdl and set ZELLIJ_PLUGIN_URL=yamcp (or a literal file:/... URI). Run `{SERVER_NAME} --check` to verify setup."
+        );
+    }
 
     let audit_sink = match resolve_audit_log_target(|k| std::env::var(k).ok()) {
         Ok(AuditLogTarget::Disabled) => NativeAuditSink::Disabled(NoopAuditSink),
@@ -339,5 +423,18 @@ mod tests {
 
         let capped = read_capped(io::Cursor::new(b"abcdef"), 4);
         assert_eq!(capped, "abcd");
+    }
+
+    #[test]
+    fn parse_cli_args_covers_all_modes_and_errors() {
+        assert_eq!(parse_cli_args(Vec::<&str>::new()).unwrap(), CliMode::ServeStdio);
+        assert_eq!(parse_cli_args(["--check"]).unwrap(), CliMode::Doctor);
+        assert_eq!(parse_cli_args(["doctor"]).unwrap(), CliMode::Doctor);
+        assert_eq!(parse_cli_args(["-h"]).unwrap(), CliMode::Help);
+        assert_eq!(parse_cli_args(["--help"]).unwrap(), CliMode::Help);
+        assert_eq!(parse_cli_args(["-V"]).unwrap(), CliMode::Version);
+        assert_eq!(parse_cli_args(["--version"]).unwrap(), CliMode::Version);
+        assert!(parse_cli_args(["--unknown"]).is_err());
+        assert!(parse_cli_args(["--check", "extra"]).is_err());
     }
 }

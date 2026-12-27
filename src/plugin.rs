@@ -7,9 +7,10 @@
 use crate::format::{analyze_payload, render_formatted_command};
 use crate::protocol::{
     AnsiMode, AnyPaneId, ApprovalDecision, ApprovalMode, ApprovalQueue, DecisionOutcome,
-    PendingItem, PipeName, PostActionCapture, QueueLimit, ReadAction, ReadGrant, ReadScope,
-    RequestCategory, RequestKind, SanitizedText, SendMode, SessionReadGrants, TerminalPaneId,
-    ValidatedApprovalRequest, WireApprovalRequest, DEFAULT_PIPE_NAME, MAX_WIRE_MESSAGE_BYTES,
+    NotifyMode, PendingItem, PingResponse, PipeName, PopupMode, PostActionCapture, QueueLimit,
+    ReadAction, ReadGrant, ReadScope, RequestCategory, RequestId, RequestKind, SanitizedText,
+    SendMode, SessionReadGrants, TerminalPaneId, ValidatedApprovalRequest, WireApprovalRequest,
+    DEFAULT_PIPE_NAME, MAX_WIRE_MESSAGE_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -52,6 +53,7 @@ pub enum PluginKey {
     ToggleAutoApprove,
     ClearSessionGrants,
     ClearHistory,
+    Dismiss,
     Other,
 }
 
@@ -65,6 +67,8 @@ pub trait PluginHost {
     fn write_chars_to_terminal(&mut self, pane_id: TerminalPaneId, chars: &str);
     fn write_bytes_to_terminal(&mut self, pane_id: TerminalPaneId, bytes: &[u8]);
     fn set_timeout(&mut self, secs: f64);
+    fn show_self(&mut self, should_float_if_hidden: bool);
+    fn hide_self(&mut self);
 }
 
 /// Approval policy state inside the plugin UI.
@@ -108,6 +112,24 @@ pub enum PermissionStatus {
     Pending,
     Granted,
     Denied,
+}
+
+impl PermissionStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+/// Pending terminal bell state emitted once inside `ZellijPlugin::render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BellState {
+    #[default]
+    Idle,
+    Pending,
 }
 
 /// Narrowed approval type passed into `execute_request`, making it impossible
@@ -159,6 +181,9 @@ pub struct PluginState {
     pane_titles: HashMap<String, SanitizedText>,
     pipe_name: PipeName,
     policy: ApprovalPolicy,
+    popup_mode: PopupMode,
+    notify_mode: NotifyMode,
+    bell_state: BellState,
     expiry_timer_armed: bool,
     permission_status: PermissionStatus,
     status_message: Option<SanitizedText>,
@@ -180,6 +205,9 @@ impl PluginState {
             pane_titles: HashMap::new(),
             pipe_name: PipeName::default_name(),
             policy: ApprovalPolicy::Manual,
+            popup_mode: PopupMode::Disabled,
+            notify_mode: NotifyMode::Off,
+            bell_state: BellState::Idle,
             expiry_timer_armed: false,
             permission_status: PermissionStatus::Pending,
             status_message: None,
@@ -197,13 +225,73 @@ impl PluginState {
         let mode =
             ApprovalMode::parse_config(configuration.get("auto_approve").map(String::as_str));
         self.policy = ApprovalPolicy::from_mode(mode);
-        if self.policy.is_auto() {
+
+        let mut config_error: Option<String> = None;
+
+        match configuration
+            .get("popup_mode")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            None => self.popup_mode = PopupMode::Disabled,
+            Some(raw) => match PopupMode::parse(raw) {
+                Ok(parsed) => self.popup_mode = parsed,
+                Err(err) => {
+                    self.popup_mode = PopupMode::Disabled;
+                    config_error = Some(err.to_string());
+                }
+            },
+        }
+
+        match configuration
+            .get("notify")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            None => self.notify_mode = NotifyMode::Off,
+            Some(raw) => match NotifyMode::parse(raw) {
+                Ok(parsed) => self.notify_mode = parsed,
+                Err(err) => {
+                    self.notify_mode = NotifyMode::Off;
+                    if config_error.is_none() {
+                        config_error = Some(err.to_string());
+                    }
+                }
+            },
+        }
+
+        if let Some(err) = config_error {
+            self.set_status(&err);
+        } else if self.policy.is_auto() {
             self.set_status("Auto-approve ON (configured)");
         }
     }
 
     pub fn pipe_name(&self) -> &PipeName {
         &self.pipe_name
+    }
+
+    pub fn popup_mode(&self) -> PopupMode {
+        self.popup_mode
+    }
+
+    pub fn notify_mode(&self) -> NotifyMode {
+        self.notify_mode
+    }
+
+    /// Consume and clear a pending terminal bell alert.
+    ///
+    /// Called only from `ZellijPlugin::render` so BEL (`\x07`) is written solely
+    /// to the plugin pane terminal stream (never corrupting protobuf stdout IPC
+    /// in `load`/`update`/`pipe`).
+    pub fn take_pending_bell(&mut self) -> bool {
+        match self.bell_state {
+            BellState::Idle => false,
+            BellState::Pending => {
+                self.bell_state = BellState::Idle;
+                true
+            }
+        }
     }
 
     pub fn approval_policy(&self) -> ApprovalPolicy {
@@ -287,6 +375,34 @@ impl PluginState {
         }
         host.unblock_cli_pipe_input(pipe_id);
         self.remember_responded_pipe(pipe_id);
+    }
+
+    fn respond_cli_pipe_json<H: PluginHost, T: serde::Serialize>(
+        &mut self,
+        host: &mut H,
+        pipe_id: &str,
+        payload: &T,
+    ) {
+        if let Ok(json) = serde_json::to_string(payload) {
+            host.cli_pipe_output(pipe_id, &format!("{json}\n"));
+        }
+        host.unblock_cli_pipe_input(pipe_id);
+        self.remember_responded_pipe(pipe_id);
+    }
+
+    fn on_queue_emptied<H: PluginHost>(&mut self, host: &mut H, queue_became_empty: bool) {
+        if self.queue.is_empty() {
+            // Clear pending bell unconditionally whenever no requests remain,
+            // even in Disabled/OnRequest modes or while auto-approve is armed.
+            self.bell_state = BellState::Idle;
+        }
+        if queue_became_empty
+            && self.queue.is_empty()
+            && self.popup_mode.auto_hides_when_empty()
+            && !self.policy.is_armed()
+        {
+            host.hide_self();
+        }
     }
 
     fn resolve_pane_label(&self, pane_id: TerminalPaneId) -> SanitizedText {
@@ -398,8 +514,10 @@ impl PluginState {
     }
 
     fn approve_selected<H: PluginHost>(&mut self, host: &mut H) {
+        let had_items = !self.queue.is_empty();
         self.sweep_expired(host);
         let Some(item) = self.queue.take_selected() else {
+            self.on_queue_emptied(host, had_items);
             return;
         };
         self.payload_scroll = 0;
@@ -417,15 +535,19 @@ impl PluginState {
                     "Expired {} before approval",
                     item.request.id().as_str()
                 ));
+                self.on_queue_emptied(host, had_items);
                 return;
             }
         }
         self.execute_request(host, item, ApprovedMode::Manual);
+        self.on_queue_emptied(host, had_items);
     }
 
     fn allow_selected_for_session<H: PluginHost>(&mut self, host: &mut H) {
+        let had_items = !self.queue.is_empty();
         self.sweep_expired(host);
         let Some(current) = self.queue.current() else {
+            self.on_queue_emptied(host, had_items);
             return;
         };
         match current.request.kind() {
@@ -437,6 +559,7 @@ impl PluginState {
         }
 
         let Some(item) = self.queue.take_selected() else {
+            self.on_queue_emptied(host, had_items);
             return;
         };
         self.payload_scroll = 0;
@@ -454,6 +577,7 @@ impl PluginState {
                     "Expired {} before approval",
                     item.request.id().as_str()
                 ));
+                self.on_queue_emptied(host, had_items);
                 return;
             }
         }
@@ -468,6 +592,7 @@ impl PluginState {
             "Allowed for session: {}",
             grant.display_label().as_str()
         ));
+        self.on_queue_emptied(host, had_items);
     }
 
     fn clear_session_grants(&mut self) {
@@ -480,8 +605,10 @@ impl PluginState {
     }
 
     fn reject_selected<H: PluginHost>(&mut self, host: &mut H, reason: &str) {
+        let had_items = !self.queue.is_empty();
         self.sweep_expired(host);
         let Some(item) = self.queue.take_selected() else {
+            self.on_queue_emptied(host, had_items);
             return;
         };
         self.payload_scroll = 0;
@@ -500,6 +627,7 @@ impl PluginState {
             item.request.id().as_str(),
             item.request.history_target()
         ));
+        self.on_queue_emptied(host, had_items);
     }
 
     fn handle_auto_approve_key(&mut self) {
@@ -527,7 +655,8 @@ impl PluginState {
 
     /// Handle a key event. Returns `true` if UI should re-render.
     pub fn handle_key<H: PluginHost>(&mut self, host: &mut H, key: PluginKey) -> bool {
-        if key != PluginKey::ToggleAutoApprove && self.policy.is_armed() {
+        let disarmed = key != PluginKey::ToggleAutoApprove && self.policy.is_armed();
+        if disarmed {
             self.policy = ApprovalPolicy::Manual;
             if key == PluginKey::CancelOrReject {
                 self.set_status("Auto-approve confirmation cancelled");
@@ -535,7 +664,7 @@ impl PluginState {
             }
         }
 
-        match key {
+        let action_changed = match key {
             PluginKey::ToggleAutoApprove => {
                 self.handle_auto_approve_key();
                 true
@@ -548,9 +677,30 @@ impl PluginState {
                 self.allow_selected_for_session(host);
                 true
             }
-            PluginKey::Reject | PluginKey::CancelOrReject => {
+            PluginKey::Reject => {
                 self.reject_selected(host, "Rejected by user in Zellij approval UI");
                 true
+            }
+            PluginKey::CancelOrReject => {
+                if self.queue.is_empty() && self.popup_mode.allows_manual_hide() {
+                    host.hide_self();
+                    self.set_status("Hidden approval pane");
+                } else {
+                    self.reject_selected(host, "Rejected by user in Zellij approval UI");
+                }
+                true
+            }
+            PluginKey::Dismiss => {
+                if !self.popup_mode.allows_manual_hide() {
+                    false
+                } else if self.queue.is_empty() {
+                    host.hide_self();
+                    self.set_status("Hidden approval pane");
+                    true
+                } else {
+                    self.set_status("Resolve pending request(s) before hiding");
+                    true
+                }
             }
             PluginKey::SelectNext => {
                 self.queue.select_next();
@@ -582,7 +732,12 @@ impl PluginState {
                 true
             }
             PluginKey::Other => false,
+        };
+
+        if disarmed && !action_changed {
+            self.set_status("Auto-approve confirmation cancelled");
         }
+        disarmed || action_changed
     }
 
     fn arm_expiry_timer_if_needed<H: PluginHost>(&mut self, host: &mut H) {
@@ -600,7 +755,9 @@ impl PluginState {
     /// Handle a periodic timer tick for TTL expiry sweep.
     pub fn handle_timer<H: PluginHost>(&mut self, host: &mut H) -> bool {
         self.expiry_timer_armed = false;
+        let had_items = !self.queue.is_empty();
         let expired = self.sweep_expired(host);
+        self.on_queue_emptied(host, had_items && self.queue.is_empty());
         self.arm_expiry_timer_if_needed(host);
         expired > 0
     }
@@ -632,7 +789,8 @@ impl PluginState {
             }
         };
 
-        self.sweep_expired(host);
+        let expired_before = self.sweep_expired(host);
+        let queue_became_empty = expired_before > 0 && self.queue.is_empty();
 
         let raw_payload = match payload {
             Some(text) if !text.trim().is_empty() => text.trim(),
@@ -641,7 +799,8 @@ impl PluginState {
                 // empty EOF message for a pipe_id that is either already answered OR
                 // currently pending in manual review. Ignore it cleanly without unblocking.
                 if self.was_pipe_responded(&cli_pipe_id) || self.queue.has_pending_pipe(&cli_pipe_id) {
-                    return false;
+                    self.on_queue_emptied(host, queue_became_empty);
+                    return expired_before > 0;
                 }
                 let err = ApprovalDecision::from_outcome(
                     "",
@@ -652,6 +811,7 @@ impl PluginState {
                 );
                 self.respond_cli_pipe(host, &cli_pipe_id, &err);
                 self.set_status("Ignored empty pipe payload");
+                self.on_queue_emptied(host, queue_became_empty);
                 return true;
             }
         };
@@ -671,6 +831,7 @@ impl PluginState {
             );
             self.respond_cli_pipe(host, &cli_pipe_id, &resp);
             self.set_status(&reason);
+            self.on_queue_emptied(host, queue_became_empty);
             return true;
         }
 
@@ -687,9 +848,32 @@ impl PluginState {
                 );
                 self.respond_cli_pipe(host, &cli_pipe_id, &resp);
                 self.set_status(&reason);
+                self.on_queue_emptied(host, queue_became_empty);
                 return true;
             }
         };
+
+        if let WireApprovalRequest::Ping(ping) = wire {
+            let safe_id = RequestId::parse(&ping.id)
+                .map(|id| id.as_str().to_string())
+                .unwrap_or_else(|_| SanitizedText::from_untrusted_bounded(&ping.id, 64).to_string());
+            let pong = PingResponse {
+                status: "pong".to_string(),
+                id: safe_id,
+                pipe_name: self.pipe_name.as_str().to_string(),
+                permission_status: self.permission_status.as_str().to_string(),
+                popup_mode: self.popup_mode.as_str().to_string(),
+                notify_mode: self.notify_mode.as_str().to_string(),
+                approval_mode: match self.policy.mode() {
+                    ApprovalMode::Manual => "manual".to_string(),
+                    ApprovalMode::Auto => "auto".to_string(),
+                },
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            self.respond_cli_pipe_json(host, &cli_pipe_id, &pong);
+            self.on_queue_emptied(host, queue_became_empty);
+            return expired_before > 0;
+        }
 
         let wire_id = wire.id().to_string();
         let wire_pane_id = wire.pane_id_for_error().to_string();
@@ -714,6 +898,7 @@ impl PluginState {
                     outcome,
                 );
                 self.set_status(&reason);
+                self.on_queue_emptied(host, queue_became_empty);
                 return true;
             }
         };
@@ -738,6 +923,7 @@ impl PluginState {
                     "Rejected already-expired request {}",
                     validated.id().as_str()
                 ));
+                self.on_queue_emptied(host, queue_became_empty);
                 return true;
             }
         }
@@ -754,8 +940,10 @@ impl PluginState {
 
         if self.policy.is_auto() {
             self.execute_request(host, item, ApprovedMode::Auto);
+            self.on_queue_emptied(host, queue_became_empty);
         } else if session_granted {
             self.execute_request(host, item, ApprovedMode::Session);
+            self.on_queue_emptied(host, queue_became_empty);
         } else {
             let req_id = item.request.id().as_str().to_string();
             let decision_pane = item.request.decision_pane_id();
@@ -765,6 +953,12 @@ impl PluginState {
                 Ok(()) => {
                     host.block_cli_pipe_input(&pipe_id);
                     self.arm_expiry_timer_if_needed(host);
+                    if self.popup_mode.shows_on_request() {
+                        host.show_self(true);
+                    }
+                    if self.notify_mode.rings_bell() {
+                        self.bell_state = BellState::Pending;
+                    }
                     self.set_status(&format!("Queued {req_id} for {}", target_label.as_str()));
                 }
                 Err(err) => {
@@ -778,6 +972,7 @@ impl PluginState {
                     );
                     self.respond_cli_pipe(host, &pipe_id, &resp);
                     self.set_status(&reason);
+                    self.on_queue_emptied(host, queue_became_empty);
                 }
             }
         }
@@ -996,6 +1191,29 @@ impl PluginState {
                 format!("{DIM}{}{RESET}", truncate_chars(narrow_plain, width))
             }
             FooterContext::WriteOrEmpty => {
+                let show_hide_hint =
+                    self.queue.is_empty() && self.popup_mode.allows_manual_hide();
+                if show_hide_hint {
+                    if grants == GrantPresence::Active {
+                        let hide_grants_plain = format!(
+                            " [y/Enter] OK  [n/Esc] No  {auto_plain}  [c] Clear grants  [q] Hide"
+                        );
+                        if hide_grants_plain.chars().count() <= width {
+                            return format!(
+                                " {GREEN}[y/Enter]{RESET} OK  {RED}[n/Esc]{RESET} No  {auto_styled}  {CYAN}[c]{RESET} Clear grants  {DIM}[q] Hide{RESET}"
+                            );
+                        }
+                    } else {
+                        let hide_plain = format!(
+                            " [y/Enter] OK  [n/Esc] No  [j/k] Nav  {auto_plain}  [r] Clr  [q] Hide"
+                        );
+                        if hide_plain.chars().count() <= width {
+                            return format!(
+                                " {GREEN}[y/Enter]{RESET} OK  {RED}[n/Esc]{RESET} No  {CYAN}[j/k]{RESET} Nav  {auto_styled}  {DIM}[r] Clr{RESET}  {DIM}[q] Hide{RESET}"
+                            );
+                        }
+                    }
+                }
                 if grants == GrantPresence::Active {
                     let extra_wide_plain = format!(
                         " [y/Enter] OK  [n/Esc] No  [j/k] Nav  [/] Scr  {auto_plain}  [c] Clear grants  [r] Clr"
@@ -1557,6 +1775,8 @@ mod tests {
         written_chars: Vec<(TerminalPaneId, String)>,
         written_bytes: Vec<(TerminalPaneId, Vec<u8>)>,
         timeouts: Vec<f64>,
+        show_self_calls: Vec<bool>,
+        hide_self_calls: usize,
     }
 
     impl PluginHost for FakeHost {
@@ -1583,6 +1803,12 @@ mod tests {
         }
         fn set_timeout(&mut self, secs: f64) {
             self.timeouts.push(secs);
+        }
+        fn show_self(&mut self, should_float_if_hidden: bool) {
+            self.show_self_calls.push(should_float_if_hidden);
+        }
+        fn hide_self(&mut self) {
+            self.hide_self_calls += 1;
         }
     }
 
@@ -3171,5 +3397,266 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn plugin_with(pairs: &[(&str, &str)]) -> PluginState {
+        let mut state = PluginState::default();
+        let cfg: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        state.load_config(&cfg);
+        state
+    }
+
+    fn write_req_json(id: &str, expires_at: u64) -> String {
+        json!({
+            "id": id,
+            "pane_id": "terminal_1",
+            "text": "echo hi",
+            "press_enter": true,
+            "expires_at_epoch_ms": expires_at
+        })
+        .to_string()
+    }
+
+    fn pipe_json(state: &mut PluginState, host: &mut FakeHost, pipe_id: &str, body: Option<&str>) -> bool {
+        state.handle_incoming_pipe(host, IncomingPipeSource::Cli(pipe_id.into()), "yamcp", body)
+    }
+
+    #[test]
+    fn popup_mode_and_notify_exhaustive_matrix_and_key_guards() {
+        for popup in [PopupMode::Disabled, PopupMode::OnRequest, PopupMode::OnRequestAutoHide] {
+            for notify in [NotifyMode::Off, NotifyMode::Bell] {
+                for auto_on in [false, true] {
+                    let mut pairs = vec![("popup_mode", popup.as_str()), ("notify", notify.as_str())];
+                    if auto_on {
+                        pairs.push(("auto_approve", "true"));
+                    }
+                    let mut state = plugin_with(&pairs);
+                    assert_eq!((state.popup_mode(), state.notify_mode()), (popup, notify));
+
+                    let mut host = FakeHost { now_ms: Some(1_000), ..FakeHost::default() };
+                    let req = write_req_json("m-1", 10_000);
+                    pipe_json(&mut state, &mut host, "p1", Some(&req));
+
+                    if auto_on {
+                        assert!(host.show_self_calls.is_empty());
+                        assert!(!state.take_pending_bell());
+                        assert_eq!(host.hide_self_calls, 0);
+                        continue;
+                    }
+
+                    assert_eq!(host.show_self_calls, if popup.shows_on_request() { vec![true] } else { vec![] });
+                    assert_eq!(state.take_pending_bell(), notify.rings_bell());
+                    assert!(!state.take_pending_bell());
+
+                    // Dismiss 'q' while pending must NOT hide
+                    assert_eq!(state.handle_key(&mut host, PluginKey::Dismiss), popup.allows_manual_hide());
+                    assert_eq!(host.hide_self_calls, 0);
+
+                    // Approve sole item -> auto-hide ONLY in OnRequestAutoHide
+                    state.handle_key(&mut host, PluginKey::Accept);
+                    assert_eq!(host.hide_self_calls, usize::from(popup.auto_hides_when_empty()));
+
+                    // Idle 'q' and 'Esc' hide in OnRequest / OnRequestAutoHide only
+                    let prev = host.hide_self_calls;
+                    assert_eq!(state.handle_key(&mut host, PluginKey::Dismiss), popup.allows_manual_hide());
+                    assert_eq!(host.hide_self_calls, prev + usize::from(popup.allows_manual_hide()));
+                    let prev2 = host.hide_self_calls;
+                    state.handle_key(&mut host, PluginKey::CancelOrReject);
+                    assert_eq!(host.hide_self_calls, prev2 + usize::from(popup.allows_manual_hide()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn popup_config_errors_and_auto_hide_edge_cases() {
+        let state = plugin_with(&[("popup_mode", "bogus"), ("notify", "toast")]);
+        assert_eq!((state.popup_mode(), state.notify_mode()), (PopupMode::Disabled, NotifyMode::Off));
+        assert!(state.status_message().unwrap().contains("Invalid popup_mode"));
+        let state2 = plugin_with(&[("notify", "toast")]);
+        assert_eq!(state2.notify_mode(), NotifyMode::Off);
+        assert!(state2.status_message().unwrap().contains("Invalid notify mode"));
+
+        let mut popup_state = plugin_with(&[("popup_mode", "on_request_auto_hide")]);
+        let mut host = FakeHost { now_ms: Some(1_000), ..FakeHost::default() };
+
+        // Expiry while armed must NOT auto-hide; Esc disarms without hiding
+        pipe_json(&mut popup_state, &mut host, "pt1", Some(&write_req_json("t-1", 5_000)));
+        assert_eq!(host.show_self_calls, vec![true]);
+        popup_state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
+        assert!(popup_state.is_auto_approve_armed());
+        host.now_ms = Some(6_000);
+        assert!(popup_state.handle_timer(&mut host));
+        assert_eq!(host.hide_self_calls, 0);
+        popup_state.handle_key(&mut host, PluginKey::CancelOrReject);
+        assert!(!popup_state.is_auto_approve_armed());
+        assert_eq!(host.hide_self_calls, 0);
+
+        // Partial expiry (timer + ping) keeps pane open; full expiry hides; empty timer is no-op
+        let (req_short, req_long) = (write_req_json("t-short", 2_000), write_req_json("t-long", 20_000));
+        host.now_ms = Some(1_000);
+        pipe_json(&mut popup_state, &mut host, "ps", Some(&req_short));
+        pipe_json(&mut popup_state, &mut host, "pl", Some(&req_long));
+        host.now_ms = Some(3_000);
+        assert!(popup_state.handle_timer(&mut host));
+        assert_eq!((popup_state.queue().len(), host.hide_self_calls), (1, 0));
+        host.now_ms = Some(21_000);
+        assert!(popup_state.handle_timer(&mut host));
+        assert_eq!(host.hide_self_calls, 1);
+        host.hide_self_calls = 0;
+        assert!(!popup_state.handle_timer(&mut host));
+        assert_eq!(host.hide_self_calls, 0);
+
+        host.now_ms = Some(1_000);
+        pipe_json(&mut popup_state, &mut host, "pp-s", Some(&req_short));
+        pipe_json(&mut popup_state, &mut host, "pp-l", Some(&req_long));
+        host.now_ms = Some(3_000);
+        assert!(pipe_json(&mut popup_state, &mut host, "p-ping-partial", Some(r#"{"kind":"ping","id":"p-partial"}"#)));
+        assert_eq!((popup_state.queue().len(), host.hide_self_calls), (1, 0));
+        host.now_ms = Some(21_000);
+        assert!(pipe_json(&mut popup_state, &mut host, "p-ping2", Some(r#"{"kind":"ping","id":"p2"}"#)));
+        assert_eq!(host.hide_self_calls, 1);
+
+        // New request right after an older item expired must NOT call hide_self before show_self
+        host.hide_self_calls = 0;
+        host.show_self_calls.clear();
+        host.now_ms = Some(1_000);
+        pipe_json(&mut popup_state, &mut host, "p-old", Some(&write_req_json("old-1", 2_000)));
+        host.now_ms = Some(3_000);
+        pipe_json(&mut popup_state, &mut host, "p-new", Some(&write_req_json("new-1", 10_000)));
+        assert_eq!((host.hide_self_calls, host.show_self_calls.len()), (0, 2));
+
+        // Reject & session-allow emptying the queue both auto-hide
+        popup_state.handle_key(&mut host, PluginKey::Reject);
+        assert_eq!(host.hide_self_calls, 1);
+        let r_req = json!({"kind": "read", "id": "r-hide", "action": "list_sessions", "expires_at_epoch_ms": 10_000}).to_string();
+        pipe_json(&mut popup_state, &mut host, "p-read", Some(&r_req));
+        popup_state.handle_key(&mut host, PluginKey::AllowForSession);
+        assert_eq!(host.hide_self_calls, 2);
+    }
+
+    #[test]
+    fn ping_pipe_responds_with_metadata_without_side_effects() {
+        let mut state = plugin_with(&[
+            ("pipe_name", "custom"),
+            ("popup_mode", "on_request_auto_hide"),
+            ("notify", "bell"),
+        ]);
+        state.set_permission_status(PermissionStatus::Granted);
+        let mut host = FakeHost { now_ms: Some(1_000), ..FakeHost::default() };
+        let ping_json = r#"{"kind":"ping","id":"doctor-ping"}"#;
+
+        assert!(!state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p-ping".into()), "custom", Some(ping_json)));
+        assert!(state.queue().is_empty() && state.queue().history().is_empty());
+        assert!(host.show_self_calls.is_empty() && host.hide_self_calls == 0 && !state.take_pending_bell());
+        assert_eq!(host.unblocked, vec!["p-ping".to_string()]);
+        let pong: PingResponse = serde_json::from_str(host.outputs[0].1.trim()).unwrap();
+        assert_eq!(
+            (pong.status.as_str(), pong.id.as_str(), pong.pipe_name.as_str(), pong.permission_status.as_str(), pong.popup_mode.as_str(), pong.notify_mode.as_str(), pong.approval_mode.as_str(), pong.version.as_str()),
+            ("pong", "doctor-ping", "custom", "granted", "on_request_auto_hide", "bell", "manual", env!("CARGO_PKG_VERSION"))
+        );
+
+        // Sanitized/bounded fallback id + ManualAutoArmed & Auto approval modes
+        let nasty_ping = json!({"kind": "ping", "id": format!("{}\u{202E}\x1b[31m", "z".repeat(80))}).to_string();
+        state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p-armed".into()), "custom", Some(&nasty_ping));
+        let pong_armed: PingResponse = serde_json::from_str(host.outputs[1].1.trim()).unwrap();
+        assert_eq!(pong_armed.approval_mode, "manual");
+        assert!(pong_armed.id.contains("...") && !pong_armed.id.contains(['\x1b', '\u{202E}']) && pong_armed.id.chars().count() <= 64);
+
+        state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
+        state.handle_incoming_pipe(&mut host, IncomingPipeSource::Cli("p-auto".into()), "custom", Some(ping_json));
+        let pong_auto: PingResponse = serde_json::from_str(host.outputs[2].1.trim()).unwrap();
+        assert_eq!(pong_auto.approval_mode, "auto");
+    }
+
+    #[test]
+    fn disarm_on_dismiss_or_other_rerenders_eof_partial_expiry_and_bell_cleared() {
+        for popup in [PopupMode::Disabled, PopupMode::OnRequest, PopupMode::OnRequestAutoHide] {
+            for key in [PluginKey::Dismiss, PluginKey::Other] {
+                let mut state = plugin_with(&[("popup_mode", popup.as_str())]);
+                let mut host = FakeHost::default();
+                state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
+                assert!(state.handle_key(&mut host, key));
+                assert!(!state.is_auto_approve_armed());
+                assert!(!state.status_message().unwrap_or("").contains("Press 'a' again"));
+            }
+        }
+
+        let mut action_state = PluginState::default();
+        let mut ahost = FakeHost::default();
+        action_state.handle_key(&mut ahost, PluginKey::ToggleAutoApprove);
+        assert!(action_state.handle_key(&mut ahost, PluginKey::ClearHistory));
+        assert!(!action_state.is_auto_approve_armed());
+        assert_eq!(action_state.status_message(), Some("Cleared recent history"));
+
+        // EOF dedup: partial expiry re-renders without hiding; full expiry hides
+        let mut state = plugin_with(&[("popup_mode", "on_request_auto_hide"), ("notify", "bell")]);
+        let mut host = FakeHost { now_ms: Some(1_000), ..FakeHost::default() };
+        let (short_req, long_req) = (write_req_json("e-short", 2_000), write_req_json("e-long", 20_000));
+        pipe_json(&mut state, &mut host, "ps", Some(&short_req));
+        pipe_json(&mut state, &mut host, "pl", Some(&long_req));
+        host.now_ms = Some(3_000);
+        assert!(pipe_json(&mut state, &mut host, "pl", None));
+        assert_eq!((state.queue().len(), host.hide_self_calls), (1, 0));
+        host.now_ms = Some(21_000);
+        assert!(pipe_json(&mut state, &mut host, "pl", None));
+        assert!(state.queue().is_empty() && host.hide_self_calls == 1);
+
+        // BellState cleared when queue empties before render() via timer (armed), accept, or reject
+        let mut bell = plugin_with(&[("notify", "bell")]);
+        let mut bhost = FakeHost { now_ms: Some(1_000), ..FakeHost::default() };
+        pipe_json(&mut bell, &mut bhost, "b1", Some(&short_req));
+        bell.handle_key(&mut bhost, PluginKey::ToggleAutoApprove);
+        bhost.now_ms = Some(3_000);
+        assert!(bell.handle_timer(&mut bhost));
+        assert!(!bell.take_pending_bell());
+
+        bhost.now_ms = Some(1_000);
+        pipe_json(&mut bell, &mut bhost, "b2", Some(&long_req));
+        bell.handle_key(&mut bhost, PluginKey::Accept);
+        assert!(!bell.take_pending_bell());
+        pipe_json(&mut bell, &mut bhost, "b3", Some(&long_req));
+        bell.handle_key(&mut bhost, PluginKey::Reject);
+        assert!(!bell.take_pending_bell());
+    }
+
+    #[test]
+    fn footer_hide_hint_fits_widths_20_to_120() {
+        let mut host = FakeHost { now_ms: Some(1_000), ..FakeHost::default() };
+        for popup in [PopupMode::Disabled, PopupMode::OnRequest, PopupMode::OnRequestAutoHide] {
+            for policy in [ApprovalPolicy::Manual, ApprovalPolicy::ManualAutoArmed, ApprovalPolicy::Auto] {
+                for has_grant in [false, true] {
+                    let mut pairs = vec![("popup_mode", popup.as_str())];
+                    if policy.is_auto() {
+                        pairs.push(("auto_approve", "true"));
+                    }
+                    let mut state = plugin_with(&pairs);
+                    if policy.is_armed() {
+                        state.handle_key(&mut host, PluginKey::ToggleAutoApprove);
+                    }
+                    if has_grant {
+                        state.session_read_grants.insert(ReadGrant::ListSessions);
+                    }
+                    for width in 20..=120 {
+                        let rendered = strip_ansi(&state.format_footer(width));
+                        assert!(rendered.chars().count() <= width, "overflow w={width}: {rendered:?}");
+                        if width >= 80 {
+                            assert_eq!(rendered.contains("[q] Hide"), popup.allows_manual_hide());
+                            if has_grant {
+                                assert!(rendered.contains("[c] Clear grants"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut state = plugin_with(&[("popup_mode", "on_request_auto_hide")]);
+        pipe_json(&mut state, &mut host, "p-fw", Some(&write_req_json("fw-1", 10_000)));
+        assert!(!strip_ansi(&state.format_footer(100)).contains("[q] Hide"));
     }
 }

@@ -7,9 +7,9 @@ use crate::audit::{
     format_utc_rfc3339, AuditEntry, AuditEvent, AuditOutcome, AuditSink, NoopAuditSink,
 };
 pub use crate::protocol::{
-    AnsiMode, ApprovalModeUsed, CaptureDelayMs, PostActionCapture, ReadApprovalMode,
-    ReadPaneOptions, ReadScope, DEFAULT_POST_ACTION_DELAY_MS, MAX_POST_ACTION_DELAY_MS,
-    POST_ACTION_DELAY_ENV, READ_APPROVAL_MODE_ENV,
+    AnsiMode, ApprovalModeUsed, CaptureDelayMs, PluginTarget, PostActionCapture, ReadApprovalMode,
+    ReadPaneOptions, ReadScope, APPROVAL_SESSION_ENV, DEFAULT_POST_ACTION_DELAY_MS,
+    MAX_POST_ACTION_DELAY_MS, POST_ACTION_DELAY_ENV, READ_APPROVAL_MODE_ENV,
 };
 use crate::protocol::{
     parse_bool_flag, AnyPaneId, ApprovalDecision, BoundedPayload, CliArgValue, PipeName,
@@ -334,12 +334,77 @@ pub fn parse_sessions_output(stdout: &str) -> Vec<SessionInfo> {
     sessions
 }
 
-fn is_ambiguous_session_error(detail: &str) -> bool {
+pub fn is_ambiguous_session_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     (lower.contains("multiple") && lower.contains("session"))
         || lower.contains("more than one session")
         || lower.contains("specify a session")
         || lower.contains("specify the session")
+        || lower.contains("following sessions are active")
+}
+
+/// Expected stdout format for a Zellij CLI invocation, used to restrict
+/// ambiguous-session stdout inspection to structured commands (`pipe`, `list-panes`)
+/// so free-form terminal text from `dump-screen` is never falsely rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedStdout {
+    Json,
+    PaneText,
+}
+
+/// Returns `true` when CLI stdout looks like Zellij's ANSI/plain session listing
+/// (emitted on exit `0` when 2+ sessions exist and `--session` is omitted on `0.46.x`).
+pub fn looks_like_session_list(stdout: &str) -> bool {
+    let trimmed = stdout.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    let mut created_lines = 0usize;
+    for line in stdout.lines() {
+        let cleaned = strip_ansi_sequences(line);
+        if cleaned.contains(" [Created ") {
+            created_lines += 1;
+        }
+    }
+    created_lines >= 2
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmbiguousSessionCheck {
+    NotAmbiguous,
+    Ambiguous { has_active_main: bool },
+}
+
+/// Detect ambiguous multi-session responses (including Zellij `0.46.x` exit-`0` output).
+/// Checks diagnostic `stderr` for all commands and inspects `stdout` for session-list
+/// structure only when `expected == ExpectedStdout::Json` (never matching free-form prose
+/// inside `dump-screen` pane output or JSON `ApprovalDecision` payloads).
+pub fn check_ambiguous_session(
+    out: &CommandOutput,
+    session: Option<&SessionName>,
+    expected: ExpectedStdout,
+) -> AmbiguousSessionCheck {
+    if session.is_some() {
+        return AmbiguousSessionCheck::NotAmbiguous;
+    }
+    let stderr_match = is_ambiguous_session_error(&out.stderr);
+    let stdout_list_match = match expected {
+        ExpectedStdout::Json => looks_like_session_list(&out.stdout),
+        ExpectedStdout::PaneText => false,
+    };
+    if stderr_match || stdout_list_match {
+        let has_active_main = looks_like_session_list(&out.stdout)
+            && parse_sessions_output(&out.stdout)
+                .iter()
+                .any(|s| s.active && s.name == "main");
+        AmbiguousSessionCheck::Ambiguous { has_active_main }
+    } else {
+        AmbiguousSessionCheck::NotAmbiguous
+    }
+}
+
+fn should_retry_on_main(action: &ReadAction, has_active_main: bool) -> bool {
+    matches!(action, ReadAction::ListSessions) && has_active_main
 }
 
 /// Validated MCP server configuration.
@@ -347,7 +412,8 @@ fn is_ambiguous_session_error(detail: &str) -> bool {
 pub struct McpConfig {
     zellij_bin: CliArgValue,
     session: Option<SessionName>,
-    plugin_url: Option<CliArgValue>,
+    approval_session: Option<SessionName>,
+    plugin_target: Option<PluginTarget>,
     plugin_configuration: Option<CliArgValue>,
     pipe_name: PipeName,
     approval_timeout: PositiveTimeoutSecs,
@@ -370,7 +436,8 @@ impl McpConfig {
         Self {
             zellij_bin,
             session,
-            plugin_url,
+            approval_session: None,
+            plugin_target: plugin_url.map(PluginTarget::from_cli_arg),
             plugin_configuration,
             pipe_name,
             approval_timeout,
@@ -379,6 +446,16 @@ impl McpConfig {
             allow_without_elicitation: false,
             post_action_capture: PostActionCapture::default_after_delay(),
         }
+    }
+
+    pub fn with_approval_session(mut self, approval_session: Option<SessionName>) -> Self {
+        self.approval_session = approval_session;
+        self
+    }
+
+    pub fn with_plugin_target(mut self, target: Option<PluginTarget>) -> Self {
+        self.plugin_target = target;
+        self
     }
 
     pub fn with_read_approval_mode(mut self, mode: ReadApprovalMode) -> Self {
@@ -413,8 +490,12 @@ impl McpConfig {
             Some(raw) => Some(SessionName::parse(&raw)?),
             None => None,
         };
-        let plugin_url = match non_empty_env("ZELLIJ_PLUGIN_URL") {
-            Some(raw) => Some(CliArgValue::parse("ZELLIJ_PLUGIN_URL", &raw)?),
+        let approval_session = match non_empty_env(APPROVAL_SESSION_ENV) {
+            Some(raw) => Some(SessionName::parse(&raw)?),
+            None => None,
+        };
+        let plugin_target = match non_empty_env("ZELLIJ_PLUGIN_URL") {
+            Some(raw) => Some(PluginTarget::parse(&raw)?),
             None => None,
         };
         let plugin_configuration = match non_empty_env("ZELLIJ_PLUGIN_CONFIGURATION") {
@@ -440,7 +521,8 @@ impl McpConfig {
         Ok(Self {
             zellij_bin,
             session,
-            plugin_url,
+            approval_session,
+            plugin_target,
             plugin_configuration,
             pipe_name,
             approval_timeout,
@@ -459,8 +541,16 @@ impl McpConfig {
         self.session.as_ref()
     }
 
+    pub fn approval_session(&self) -> Option<&SessionName> {
+        self.approval_session.as_ref()
+    }
+
+    pub fn plugin_target(&self) -> Option<&PluginTarget> {
+        self.plugin_target.as_ref()
+    }
+
     pub fn plugin_url(&self) -> Option<&CliArgValue> {
-        self.plugin_url.as_ref()
+        self.plugin_target.as_ref().map(PluginTarget::as_cli_arg)
     }
 
     pub fn plugin_configuration(&self) -> Option<&CliArgValue> {
@@ -492,6 +582,49 @@ impl McpConfig {
     }
 }
 
+/// Build the argv passed to `zellij` for `zellij pipe` invocations.
+///
+/// Shared between [`ZellijMcpServer`] and the `--check`/`doctor` self-diagnostic.
+/// For explicit URLs (`file:...`, etc.), auto-supplies `--plugin-configuration pipe_name=<name>`
+/// when `ZELLIJ_PLUGIN_CONFIGURATION` is unset so Zellij `0.45.1+` routes to the existing
+/// layout instance. For bare `plugins {}` aliases (e.g. `yamcp`), omits `--plugin-configuration`
+/// unless explicitly configured so Zellij `0.46.x` matches the alias config block without
+/// spawning a duplicate floating pane.
+pub fn build_pipe_args(config: &McpConfig, session: Option<&SessionName>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(s) = session {
+        args.push("--session".to_string());
+        args.push(s.as_str().to_string());
+    }
+    args.extend([
+        "pipe".to_string(),
+        "--name".to_string(),
+        config.pipe_name.as_str().to_string(),
+    ]);
+    match &config.plugin_target {
+        Some(PluginTarget::Url(url)) => {
+            args.push("--plugin".to_string());
+            args.push(url.as_str().to_string());
+            let plugin_cfg = match &config.plugin_configuration {
+                Some(cfg) => cfg.as_str().to_string(),
+                None => format!("pipe_name={}", config.pipe_name.as_str()),
+            };
+            args.push("--plugin-configuration".to_string());
+            args.push(plugin_cfg);
+        }
+        Some(PluginTarget::Alias(alias)) => {
+            args.push("--plugin".to_string());
+            args.push(alias.as_str().to_string());
+            if let Some(cfg) = &config.plugin_configuration {
+                args.push("--plugin-configuration".to_string());
+                args.push(cfg.as_str().to_string());
+            }
+        }
+        None => {}
+    }
+    args
+}
+
 /// JSON schema descriptors and MCP annotations for all exposed tools.
 pub fn tool_definitions() -> Value {
     let session_schema = json!({
@@ -510,7 +643,12 @@ pub fn tool_definitions() -> Value {
             "description": "List available Zellij sessions on this host as structured JSON ({name, active, raw}). Requires human approval (Zellij AI Approval Gate by default; configurable via ZELLIJ_READ_APPROVAL).",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "session": {
+                        "type": "string",
+                        "description": "Optional Zellij session name used only to route the approval prompt when ZELLIJ_READ_APPROVAL=zellij and multiple sessions exist (overrides ZELLIJ_APPROVAL_SESSION and ZELLIJ_SESSION)."
+                    }
+                },
                 "additionalProperties": false
             },
             "annotations": {
@@ -674,15 +812,29 @@ fn format_zellij_failure(
     action: &str,
     out: &CommandOutput,
     session: Option<&SessionName>,
+    expected: ExpectedStdout,
 ) -> String {
-    let detail = format_failure_detail(out);
-    if session.is_none() && is_ambiguous_session_error(&detail) {
-        format!(
-            "{action} failed: {detail} (Hint: multiple Zellij sessions exist; call 'list_sessions' and pass the target name via the 'session' parameter, or set ZELLIJ_SESSION.)"
-        )
-    } else {
-        format!("{action} failed: {detail}")
+    if matches!(
+        check_ambiguous_session(out, session, expected),
+        AmbiguousSessionCheck::Ambiguous { .. }
+    ) {
+        return format!(
+            "{action} failed: multiple active Zellij sessions exist (Hint: call 'list_sessions' and pass the target name via the 'session' parameter, or set ZELLIJ_SESSION.)"
+        );
     }
+    let detail = format_failure_detail(out);
+    format!("{action} failed: {detail}")
+}
+
+fn format_list_sessions_ambiguous_hint() -> String {
+    format!(
+        "zellij pipe failed: multiple active Zellij sessions exist and no approval session was specified. Pass 'session' to 'list_sessions', set {APPROVAL_SESSION_ENV} or ZELLIJ_SESSION, name your primary session 'main', or set {READ_APPROVAL_MODE_ENV}=elicitation|client."
+    )
+}
+
+fn format_pipe_ambiguous_hint() -> String {
+    "zellij pipe failed: multiple active Zellij sessions exist; call 'list_sessions' and pass the target name via the 'session' parameter, or set ZELLIJ_SESSION."
+        .to_string()
 }
 
 fn format_list_sessions_elicitation_message() -> String {
@@ -730,6 +882,7 @@ fn format_read_pane_elicitation_message(
 struct ReadAuditMeta {
     pipe_name: Option<String>,
     request_id: Option<String>,
+    approval_session: Option<String>,
 }
 
 struct ReadPaneAudit<'a> {
@@ -755,6 +908,9 @@ enum PipeApprovalOutcome {
     TimedOut {
         decision: ApprovalDecision,
         reason: String,
+    },
+    AmbiguousSession {
+        has_active_main: bool,
     },
     Error(String),
 }
@@ -871,6 +1027,23 @@ where
         }
     }
 
+    fn resolve_list_sessions_approval_session(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Option<SessionName>, String> {
+        match arguments.get("session") {
+            None | Some(Value::Null) => Ok(self
+                .config
+                .approval_session
+                .clone()
+                .or_else(|| self.config.session.clone())),
+            Some(Value::String(raw)) => SessionName::parse(raw)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            Some(_) => Err("Invalid string parameter 'session'.".to_string()),
+        }
+    }
+
     fn base_args_for(session: Option<&SessionName>) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(s) = session {
@@ -889,22 +1062,7 @@ where
             return PipeApprovalOutcome::Error("Failed to serialize approval request.".to_string());
         };
 
-        let mut args = Self::base_args_for(session);
-        args.extend([
-            "pipe".to_string(),
-            "--name".to_string(),
-            self.config.pipe_name.as_str().to_string(),
-        ]);
-        if let Some(plugin_url) = &self.config.plugin_url {
-            args.push("--plugin".to_string());
-            args.push(plugin_url.as_str().to_string());
-            let plugin_cfg = match &self.config.plugin_configuration {
-                Some(cfg) => cfg.as_str().to_string(),
-                None => format!("pipe_name={}", self.config.pipe_name.as_str()),
-            };
-            args.push("--plugin-configuration".to_string());
-            args.push(plugin_cfg);
-        }
+        let args = build_pipe_args(&self.config, session);
 
         // Transport JSON payload via stdin (NOT argv) to prevent /proc/<pid>/cmdline
         // secret leaks and ARG_MAX limits.
@@ -934,8 +1092,21 @@ where
             Ok(out) => out,
         };
 
+        // Check ambiguous multi-session output BEFORE inspecting exit_code or JSON:
+        // Zellij 0.46.x exits 0 and prints the ANSI session list on stdout.
+        if let AmbiguousSessionCheck::Ambiguous { has_active_main } =
+            check_ambiguous_session(&out, session, ExpectedStdout::Json)
+        {
+            return PipeApprovalOutcome::AmbiguousSession { has_active_main };
+        }
+
         if out.exit_code != Some(0) {
-            return PipeApprovalOutcome::Error(format_zellij_failure("zellij pipe", &out, session));
+            return PipeApprovalOutcome::Error(format_zellij_failure(
+                "zellij pipe",
+                &out,
+                session,
+                ExpectedStdout::Json,
+            ));
         }
 
         let trimmed = out.stdout.trim();
@@ -976,8 +1147,8 @@ where
                 }
             }
             Err(err) => PipeApprovalOutcome::Error(format!(
-                "Invalid JSON decision from approval plugin: {err} (raw: {})",
-                SanitizedText::from_untrusted(trimmed)
+                "Invalid JSON decision from approval plugin: {err} (received {} non-JSON byte(s) on stdout; raw output redacted).",
+                trimmed.len()
             )),
         }
     }
@@ -1014,17 +1185,38 @@ where
                 let now_ms = (self.clock_ms)();
                 let expires_at =
                     now_ms.saturating_add(self.config.approval_timeout.as_millis_u64());
-                let meta = ReadAuditMeta {
+                let mut meta = ReadAuditMeta {
                     pipe_name: Some(self.config.pipe_name.as_str().to_string()),
                     request_id: Some(req_id.as_str().to_string()),
+                    approval_session: pipe_session.map(|s| s.as_str().to_string()),
                 };
+                let is_list_sessions = matches!(action, ReadAction::ListSessions);
+                let retry_action_is_list_sessions = should_retry_on_main(&action, true);
                 let request = ValidatedApprovalRequest::new_read(
                     req_id,
                     action,
                     Some(SanitizedText::from_untrusted(SERVER_NAME)),
                     Some(expires_at),
                 );
-                match self.request_plugin_approval(pipe_session, &request) {
+                let outcome = match self.request_plugin_approval(pipe_session, &request) {
+                    PipeApprovalOutcome::AmbiguousSession { has_active_main }
+                        if retry_action_is_list_sessions && has_active_main =>
+                    {
+                        match SessionName::parse("main") {
+                            Ok(main_session) => {
+                                meta.approval_session = Some(main_session.as_str().to_string());
+                                self.request_plugin_approval(Some(&main_session), &request)
+                            }
+                            Err(_) => PipeApprovalOutcome::Error(format_list_sessions_ambiguous_hint()),
+                        }
+                    }
+                    other @ (PipeApprovalOutcome::Approved { .. }
+                    | PipeApprovalOutcome::Rejected { .. }
+                    | PipeApprovalOutcome::TimedOut { .. }
+                    | PipeApprovalOutcome::AmbiguousSession { .. }
+                    | PipeApprovalOutcome::Error(_)) => other,
+                };
+                match outcome {
                     PipeApprovalOutcome::Approved { .. } => ReadAuthOutcome::Approved(meta),
                     PipeApprovalOutcome::Rejected { reason, .. } => ReadAuthOutcome::Rejected {
                         meta,
@@ -1033,6 +1225,14 @@ where
                     PipeApprovalOutcome::TimedOut { reason, .. } => ReadAuthOutcome::TimedOut {
                         meta,
                         message: reason,
+                    },
+                    PipeApprovalOutcome::AmbiguousSession { .. } => ReadAuthOutcome::Error {
+                        meta,
+                        message: if is_list_sessions {
+                            format_list_sessions_ambiguous_hint()
+                        } else {
+                            format_pipe_ambiguous_hint()
+                        },
                     },
                     PipeApprovalOutcome::Error(message) => ReadAuthOutcome::Error { meta, message },
                 }
@@ -1067,6 +1267,7 @@ where
             timestamp: self.timestamp_now(),
             event: AuditEvent::ListSessions,
             session: None,
+            approval_session: meta.approval_session,
             pipe_name: meta.pipe_name,
             request_id: meta.request_id,
             pane_id: None,
@@ -1080,11 +1281,27 @@ where
         });
     }
 
-    fn tool_list_sessions<E: ElicitationChannel>(&self, elicitor: &mut E) -> Value {
+    fn tool_list_sessions<E: ElicitationChannel>(
+        &self,
+        arguments: &Map<String, Value>,
+        elicitor: &mut E,
+    ) -> Value {
+        let pipe_session = match self.resolve_list_sessions_approval_session(arguments) {
+            Ok(s) => s,
+            Err(msg) => {
+                self.record_list_sessions(
+                    ReadAuditMeta::default(),
+                    AuditOutcome::Error,
+                    Some(msg.clone()),
+                    None,
+                );
+                return tool_text(msg, true);
+            }
+        };
         let prompt = format_list_sessions_elicitation_message();
         let meta = match self.authorize_read_action(
             ReadAction::ListSessions,
-            self.config.session.as_ref(),
+            pipe_session.as_ref(),
             &prompt,
             elicitor,
         ) {
@@ -1157,6 +1374,7 @@ where
             timestamp: self.timestamp_now(),
             event: AuditEvent::ListPanes,
             session: session.map(|s| s.as_str().to_string()),
+            approval_session: meta.approval_session,
             pipe_name: meta.pipe_name,
             request_id: meta.request_id,
             pane_id: None,
@@ -1254,13 +1472,31 @@ where
                 (AuditOutcome::Error, Some(msg.clone()), None, tool_text(msg, true))
             }
             Ok(out) if out.exit_code != Some(0) => {
-                let msg = format_zellij_failure("zellij action list-panes", &out, session.as_ref());
+                let msg = format_zellij_failure(
+                    "zellij action list-panes",
+                    &out,
+                    session.as_ref(),
+                    ExpectedStdout::Json,
+                );
                 (AuditOutcome::Error, Some(msg.clone()), None, tool_text(msg, true))
             }
             Ok(out) => {
-                let body = out.stdout.trim().to_string();
-                let len = body.len();
-                (AuditOutcome::Ok, None, Some(len), tool_text(body, false))
+                if matches!(
+                    check_ambiguous_session(&out, session.as_ref(), ExpectedStdout::Json),
+                    AmbiguousSessionCheck::Ambiguous { .. }
+                ) {
+                    let msg = format_zellij_failure(
+                        "zellij action list-panes",
+                        &out,
+                        session.as_ref(),
+                        ExpectedStdout::Json,
+                    );
+                    (AuditOutcome::Error, Some(msg.clone()), None, tool_text(msg, true))
+                } else {
+                    let body = out.stdout.trim().to_string();
+                    let len = body.len();
+                    (AuditOutcome::Ok, None, Some(len), tool_text(body, false))
+                }
             }
         };
 
@@ -1274,6 +1510,7 @@ where
             timestamp: self.timestamp_now(),
             event: AuditEvent::ReadPane,
             session: record.session.map(|s| s.as_str().to_string()),
+            approval_session: record.meta.approval_session,
             pipe_name: record.meta.pipe_name,
             request_id: record.meta.request_id,
             pane_id: record.pane_id,
@@ -1483,7 +1720,12 @@ where
                 return tool_text(msg, true);
             }
             Ok(out) if out.exit_code != Some(0) => {
-                let msg = format_zellij_failure("zellij action list-panes", &out, session.as_ref());
+                let msg = format_zellij_failure(
+                    "zellij action list-panes",
+                    &out,
+                    session.as_ref(),
+                    ExpectedStdout::Json,
+                );
                 self.record_read_pane(ReadPaneAudit {
                     session: session.as_ref(),
                     meta,
@@ -1496,7 +1738,31 @@ where
                 });
                 return tool_text(msg, true);
             }
-            Ok(out) => out,
+            Ok(out) => {
+                if matches!(
+                    check_ambiguous_session(&out, session.as_ref(), ExpectedStdout::Json),
+                    AmbiguousSessionCheck::Ambiguous { .. }
+                ) {
+                    let msg = format_zellij_failure(
+                        "zellij action list-panes",
+                        &out,
+                        session.as_ref(),
+                        ExpectedStdout::Json,
+                    );
+                    self.record_read_pane(ReadPaneAudit {
+                        session: session.as_ref(),
+                        meta,
+                        pane_id: Some(canonical),
+                        scope: Some(scope),
+                        ansi: Some(ansi),
+                        outcome: AuditOutcome::Error,
+                        reason: Some(msg.clone()),
+                        byte_len: None,
+                    });
+                    return tool_text(msg, true);
+                }
+                out
+            }
         };
         match pane_exists_in_list_json(&list_out.stdout, pane_id) {
             Ok(true) => {}
@@ -1580,8 +1846,12 @@ where
                 tool_text(msg, true)
             }
             Ok(out) if out.exit_code != Some(0) => {
-                let msg =
-                    format_zellij_failure("zellij action dump-screen", &out, session.as_ref());
+                let msg = format_zellij_failure(
+                    "zellij action dump-screen",
+                    &out,
+                    session.as_ref(),
+                    ExpectedStdout::PaneText,
+                );
                 self.record_read_pane(ReadPaneAudit {
                     session: session.as_ref(),
                     meta,
@@ -1595,6 +1865,28 @@ where
                 tool_text(msg, true)
             }
             Ok(out) => {
+                if matches!(
+                    check_ambiguous_session(&out, session.as_ref(), ExpectedStdout::PaneText),
+                    AmbiguousSessionCheck::Ambiguous { .. }
+                ) {
+                    let msg = format_zellij_failure(
+                        "zellij action dump-screen",
+                        &out,
+                        session.as_ref(),
+                        ExpectedStdout::PaneText,
+                    );
+                    self.record_read_pane(ReadPaneAudit {
+                        session: session.as_ref(),
+                        meta,
+                        pane_id: Some(canonical),
+                        scope: Some(scope),
+                        ansi: Some(ansi),
+                        outcome: AuditOutcome::Error,
+                        reason: Some(msg.clone()),
+                        byte_len: None,
+                    });
+                    return tool_text(msg, true);
+                }
                 let byte_len = out.stdout.len();
                 self.record_read_pane(ReadPaneAudit {
                     session: session.as_ref(),
@@ -1620,6 +1912,7 @@ where
             timestamp: self.timestamp_now(),
             event,
             session: record.session.map(|s| s.as_str().to_string()),
+            approval_session: None,
             pipe_name: Some(self.config.pipe_name.as_str().to_string()),
             request_id: record.request_id,
             pane_id: record.pane_id,
@@ -1677,6 +1970,7 @@ where
         let meta = ReadAuditMeta {
             pipe_name: Some(self.config.pipe_name.as_str().to_string()),
             request_id: Some(request_id.to_string()),
+            approval_session: None,
         };
 
         match self.runner.run(&spec) {
@@ -1715,7 +2009,12 @@ where
                 }
             }
             Ok(out) if out.exit_code != Some(0) => {
-                let message = format_zellij_failure("zellij action dump-screen", &out, session);
+                let message = format_zellij_failure(
+                    "zellij action dump-screen",
+                    &out,
+                    session,
+                    ExpectedStdout::PaneText,
+                );
                 self.record_read_pane(ReadPaneAudit {
                     session,
                     meta,
@@ -1732,6 +2031,31 @@ where
                 }
             }
             Ok(out) => {
+                if matches!(
+                    check_ambiguous_session(&out, session, ExpectedStdout::PaneText),
+                    AmbiguousSessionCheck::Ambiguous { .. }
+                ) {
+                    let message = format_zellij_failure(
+                        "zellij action dump-screen",
+                        &out,
+                        session,
+                        ExpectedStdout::PaneText,
+                    );
+                    self.record_read_pane(ReadPaneAudit {
+                        session,
+                        meta,
+                        pane_id: Some(canonical.clone()),
+                        scope: Some(ReadScope::VisibleScreen),
+                        ansi: Some(AnsiMode::Plain),
+                        outcome: AuditOutcome::Error,
+                        reason: Some(message.clone()),
+                        byte_len: None,
+                    });
+                    return PostActionObservation::Error {
+                        pane_id: canonical,
+                        message,
+                    };
+                }
                 let byte_len = out.stdout.len();
                 self.record_read_pane(ReadPaneAudit {
                     session,
@@ -1959,6 +2283,19 @@ where
                 let body = serde_json::to_string(&envelope).unwrap_or_default();
                 tool_text(body, true)
             }
+            PipeApprovalOutcome::AmbiguousSession { .. } => {
+                let msg = format_pipe_ambiguous_hint();
+                self.record_send(SendAudit {
+                    session: session.as_ref(),
+                    mode,
+                    request_id: logged_req_id,
+                    pane_id: logged_pane,
+                    payload: logged_payload,
+                    outcome: AuditOutcome::Error,
+                    reason: Some(msg.clone()),
+                });
+                tool_text(msg, true)
+            }
             PipeApprovalOutcome::Error(msg) => {
                 self.record_send(SendAudit {
                     session: session.as_ref(),
@@ -1982,7 +2319,7 @@ where
         elicitor: &mut E,
     ) -> Result<Value, String> {
         match name {
-            "list_sessions" => Ok(self.tool_list_sessions(elicitor)),
+            "list_sessions" => Ok(self.tool_list_sessions(arguments, elicitor)),
             "list_panes" => Ok(self.tool_list_panes(arguments, elicitor)),
             "read_pane" => Ok(self.tool_read_pane(arguments, elicitor)),
             "send_command" => Ok(self.send_with_approval(arguments, SendMode::Command)),
@@ -4948,5 +5285,195 @@ mod tests {
         assert_adversarial("send_text", st_base.clone(), "pane_id", &invalid_pane_ids);
         assert_adversarial("send_text", st_base.clone(), "text", &invalid_payloads);
         assert_adversarial("send_text", st_base, "wait_ms", &invalid_common);
+    }
+
+    fn cfg_env(pairs: &[(&str, &str)]) -> McpConfig {
+        McpConfig::from_lookup(|k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).into()))
+            .unwrap()
+    }
+
+    fn ambig_out(stdout: &str, stderr: &str) -> Result<CommandOutput, RunnerError> {
+        Ok(CommandOutput {
+            exit_code: Some(0),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        })
+    }
+
+    #[test]
+    fn build_pipe_args_url_vs_alias_vs_broadcast() {
+        let base = cfg_env(&[]);
+        let sess = SessionName::parse("dev").unwrap();
+        assert_eq!(build_pipe_args(&base, None), vec!["pipe", "--name", "yamcp"]);
+        assert_eq!(build_pipe_args(&base, Some(&sess)), vec!["--session", "dev", "pipe", "--name", "yamcp"]);
+
+        let url_cfg = base.clone().with_plugin_target(Some(PluginTarget::parse("file:/tmp/p.wasm").unwrap()));
+        assert_eq!(
+            build_pipe_args(&url_cfg, Some(&sess)),
+            vec!["--session", "dev", "pipe", "--name", "yamcp", "--plugin", "file:/tmp/p.wasm", "--plugin-configuration", "pipe_name=yamcp"]
+        );
+
+        let alias_cfg = base.with_plugin_target(Some(PluginTarget::parse("yamcp").unwrap()));
+        assert_eq!(build_pipe_args(&alias_cfg, None), vec!["pipe", "--name", "yamcp", "--plugin", "yamcp"]);
+
+        let alias_explicit = cfg_env(&[("ZELLIJ_PLUGIN_URL", "yamcp"), ("ZELLIJ_PLUGIN_CONFIGURATION", "pipe_name=custom")]);
+        assert_eq!(
+            build_pipe_args(&alias_explicit, None),
+            vec!["pipe", "--name", "yamcp", "--plugin", "yamcp", "--plugin-configuration", "pipe_name=custom"]
+        );
+    }
+
+    #[test]
+    fn multi_session_exit_zero_redaction_main_fallback_and_approval_session() {
+        let ambig_stdout = "\x1b[32;1msecret-alpha\x1b[m [Created \x1b[35;1m2s\x1b[m ago]\n\x1b[32;1msecret-beta\x1b[m [Created \x1b[35;1m1s\x1b[m ago]\n";
+        let ambig_with_main = "\x1b[32;1mmain\x1b[m [Created \x1b[35;1m5s\x1b[m ago]\n\x1b[32;1mworker\x1b[m [Created \x1b[35;1m1s\x1b[m ago]\n";
+        let ambig_stderr = "Please specify the session name to send actions to. The following sessions are active:\n";
+        let approved = r#"{"status":"approved","id":"req-abc","pane_id":"","mode":"manual"}"#;
+        let unset = cfg_env(&[]);
+        let client_cfg = cfg_env(&[("ZELLIJ_READ_APPROVAL", "client")]);
+
+        // 1. Ambiguous exit 0 without "main" -> redacted error with hint
+        let srv_ambig = make_server(unset.clone(), vec![ambig_out(ambig_stdout, ambig_stderr)]);
+        let res = srv_ambig.call_tool("list_sessions", &Map::new()).unwrap();
+        let msg = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(res["isError"], true);
+        assert!(msg.contains("ZELLIJ_APPROVAL_SESSION") && !msg.contains("secret-alpha") && !msg.contains("secret-beta"));
+
+        // 2. Ambiguous exit 0 with active "main" -> auto-retries on --session main & records audit.approval_session
+        let srv_main = ZellijMcpServer::with_audit_sink(
+            unset.clone(),
+            FakeRunner::new(vec![
+                ambig_out(ambig_with_main, ambig_stderr),
+                ok_out(&format!("{approved}\n")),
+                ok_out("main [Created 5s ago]\nworker [Created 1s ago]\n"),
+            ]),
+            || 1_000,
+            || RequestId::parse("req-abc").unwrap(),
+            RecordingAuditSink::default(),
+        );
+        assert_eq!(srv_main.call_tool("list_sessions", &Map::new()).unwrap()["isError"], false);
+        let calls = srv_main.runner.calls();
+        assert_eq!(calls.len(), 3);
+        assert!(!calls[0].args.contains(&"--session".to_string()));
+        assert_eq!(&calls[1].args[..2], ["--session", "main"]);
+        assert_eq!(srv_main.audit.entries()[0].session, None);
+        assert_eq!(srv_main.audit.entries()[0].approval_session.as_deref(), Some("main"));
+
+        // 3. Invalid JSON stdout is redacted
+        let srv_bad_json = make_server(unset.clone(), vec![ok_out("SECRET_SESSION_TOKEN_XYZ\nnot json at all")]);
+        let bad_res = srv_bad_json.call_tool("list_sessions", &Map::new()).unwrap();
+        let bad_msg = bad_res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(bad_res["isError"], true);
+        assert!(bad_msg.contains("Invalid JSON decision") && bad_msg.contains("redacted") && !bad_msg.contains("SECRET_SESSION_TOKEN_XYZ"));
+
+        // 4. ZELLIJ_APPROVAL_SESSION routes list_sessions, explicit session arg overrides it, audit records both
+        assert!(!looks_like_session_list(""));
+        assert!(!looks_like_session_list("{ \"a\": \"x [Created 1s ago]\ny [Created 2s ago]\" }"));
+        assert!(!looks_like_session_list("[\"x [Created 1s ago]\",\n\"y [Created 2s ago]\"]"));
+        assert!(looks_like_session_list("a [Created 1s ago]\nb [Created 2s ago]\n"));
+        let cfg_appr = cfg_env(&[("ZELLIJ_APPROVAL_SESSION", "ops")]);
+        assert_eq!(cfg_appr.approval_session().map(SessionName::as_str), Some("ops"));
+        let srv_appr = ZellijMcpServer::with_audit_sink(
+            cfg_appr,
+            FakeRunner::new(vec![
+                ok_out(&format!("{approved}\n")),
+                ok_out("ops [Created 1s ago]\nwork [Created 2s ago]\n"),
+                ok_out(&format!("{approved}\n")),
+                ok_out("custom [Created 1s ago]\nwork [Created 2s ago]\n"),
+            ]),
+            || 1_000,
+            || RequestId::parse("req-abc").unwrap(),
+            RecordingAuditSink::default(),
+        );
+        let _ = srv_appr.call_tool("list_sessions", &Map::new()).unwrap();
+        let mut override_args = Map::new();
+        override_args.insert("session".into(), json!("custom"));
+        let _ = srv_appr.call_tool("list_sessions", &override_args).unwrap();
+        let acalls = srv_appr.runner.calls();
+        assert_eq!(&acalls[0].args[..2], ["--session", "ops"]);
+        assert_eq!(&acalls[2].args[..2], ["--session", "custom"]);
+        let logged = srv_appr.audit.entries();
+        assert_eq!((logged[0].session.as_ref(), logged[0].approval_session.as_deref()), (None, Some("ops")));
+        assert_eq!((logged[1].session.as_ref(), logged[1].approval_session.as_deref()), (None, Some("custom")));
+
+        // 5. Invalid session param fails without spawning zellij
+        let mut bad_args = Map::new();
+        bad_args.insert("session".into(), json!("../evil"));
+        assert_eq!(srv_appr.call_tool("list_sessions", &bad_args).unwrap()["isError"], true);
+        assert_eq!(srv_appr.runner.calls().len(), 4);
+
+        // 6. list_panes & read_pane reject exit-0 ambiguous stdout cleanly
+        let srv_lp = make_server(client_cfg.clone(), vec![ambig_out(ambig_stdout, "")]);
+        let lp_res = srv_lp.call_tool("list_panes", &Map::new()).unwrap();
+        assert_eq!(lp_res["isError"], true);
+        assert!(!lp_res["content"][0]["text"].as_str().unwrap().contains("secret-alpha"));
+
+        let mut rp_args = Map::new();
+        rp_args.insert("pane_id".into(), json!("terminal_1"));
+        let srv_rp = make_server(
+            client_cfg.clone(),
+            vec![ok_out(r#"[{"id":1,"is_plugin":false}]"#), ambig_out(ambig_stdout, ambig_stderr)],
+        );
+        let rp_res = srv_rp.call_tool("read_pane", &rp_args).unwrap();
+        assert_eq!(rp_res["isError"], true);
+        assert!(!rp_res["content"][0]["text"].as_str().unwrap().contains("secret-alpha"));
+
+        // 7-8. send_command pipe & post-action capture reject exit-0 ambiguous output cleanly
+        let mut sc_args = Map::new();
+        sc_args.insert("pane_id".into(), json!("terminal_1"));
+        sc_args.insert("command".into(), json!("echo hi"));
+        let srv_sc = make_server(unset.clone(), vec![ambig_out(ambig_stdout, ambig_stderr)]);
+        let sc_res = srv_sc.call_tool("send_command", &sc_args).unwrap();
+        let sc_msg = sc_res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(sc_res["isError"], true);
+        assert!(sc_msg.contains("multiple active Zellij sessions") && !sc_msg.contains("secret-alpha"));
+
+        let srv_obs = make_server(
+            unset.clone(),
+            vec![
+                ok_out(r#"{"status":"approved","id":"req-abc","pane_id":"terminal_1","mode":"manual"}"#),
+                ambig_out(ambig_stdout, ambig_stderr),
+            ],
+        );
+        let obs_res = srv_obs.call_tool("send_command", &sc_args).unwrap();
+        assert_eq!(obs_res["isError"], false);
+        let env: ActionResponse = serde_json::from_str(obs_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        match env.observation {
+            PostActionObservation::Error { message, .. } => {
+                assert!(!message.contains("secret-alpha") && message.contains("multiple active Zellij sessions"));
+            }
+            other => panic!("expected Error observation, got {other:?}"),
+        }
+
+        // 9-11. No false positives on dump-screen prose, JSON Rejected prose, or single-line "main"
+        let prose = "Error: multiple active Zellij sessions exist; please specify a session.\n";
+        let srv_prose = make_server(client_cfg.clone(), vec![ok_out(r#"[{"id":1,"is_plugin":false}]"#), ok_out(prose)]);
+        let prose_res = srv_prose.call_tool("read_pane", &rp_args).unwrap();
+        assert_eq!((prose_res["isError"].clone(), prose_res["content"][0]["text"].as_str()), (json!(false), Some(prose)));
+
+        let rej_prose = r#"{"status":"rejected","id":"req-abc","pane_id":"","reason":"please specify a session"}"#;
+        let rej_res = make_server(unset.clone(), vec![ok_out(&format!("{rej_prose}\n"))])
+            .call_tool("list_sessions", &Map::new())
+            .unwrap();
+        assert_eq!((rej_res["isError"].clone(), rej_res["content"][0]["text"].as_str()), (json!(true), Some("please specify a session")));
+
+        let bad_main = CommandOutput { exit_code: Some(0), stdout: "main".into(), stderr: ambig_stderr.into() };
+        assert_eq!(
+            check_ambiguous_session(&bad_main, None, ExpectedStdout::Json),
+            AmbiguousSessionCheck::Ambiguous { has_active_main: false }
+        );
+
+        // 13-14. list_panes does not auto-route to "main"; read_pane propagates list-panes failure
+        let srv_lp_no_main = make_server(unset, vec![ambig_out(ambig_with_main, ambig_stderr)]);
+        assert_eq!(srv_lp_no_main.call_tool("list_panes", &Map::new()).unwrap()["isError"], true);
+        assert_eq!(srv_lp_no_main.runner.calls().len(), 1);
+
+        let srv_rp_fail = make_server(
+            client_cfg,
+            vec![Ok(CommandOutput { exit_code: Some(1), stdout: String::new(), stderr: "list-panes boom".into() })],
+        );
+        let rp_fail = srv_rp_fail.call_tool("read_pane", &rp_args).unwrap();
+        assert_eq!(rp_fail["isError"], true);
+        assert!(rp_fail["content"][0]["text"].as_str().unwrap().contains("list-panes boom"));
     }
 }

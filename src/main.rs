@@ -55,6 +55,14 @@ impl PluginHost for WasmHost {
     fn set_timeout(&mut self, secs: f64) {
         set_timeout(secs);
     }
+
+    fn show_self(&mut self, should_float_if_hidden: bool) {
+        show_self(should_float_if_hidden);
+    }
+
+    fn hide_self(&mut self) {
+        hide_self();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -81,6 +89,7 @@ fn map_bare_key(key: BareKey) -> PluginKey {
         BareKey::Char('a') => PluginKey::ToggleAutoApprove,
         BareKey::Char('c') => PluginKey::ClearSessionGrants,
         BareKey::Char('r') => PluginKey::ClearHistory,
+        BareKey::Char('q') => PluginKey::Dismiss,
         _ => PluginKey::Other,
     }
 }
@@ -159,6 +168,11 @@ impl ZellijPlugin for ZellijApprovalPlugin {
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
+        // Emit terminal bell (BEL) only inside `render()` so stdout is never
+        // corrupted during protobuf host IPC in `load()`, `update()`, or `pipe()`.
+        if self.state.take_pending_bell() {
+            print!("\x07");
+        }
         let lines = self.state.render_lines(rows, cols);
         let total = lines.len();
         for (i, line) in lines.into_iter().enumerate() {
